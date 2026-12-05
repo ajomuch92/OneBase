@@ -766,9 +766,12 @@ function CollectionPanel({ def, onEdit, onDelete, onRefresh }: {
     [def.name, page]
   )
 
+  // Records changed: reload this page of records and the collection counts
+  const refresh = () => { refetch(); onRefresh() }
+
   async function handleDeleteRecord(id: string) {
     if (!confirm('Delete this record?')) return
-    try { await apiFetch(`/api/${def.name}/${id}`, { method: 'DELETE' }); refetch() }
+    try { await apiFetch(`/api/${def.name}/${id}`, { method: 'DELETE' }); refresh() }
     catch (e: any) { alert(e.message) }
   }
 
@@ -807,7 +810,7 @@ function CollectionPanel({ def, onEdit, onDelete, onRefresh }: {
         <div style="display:flex;justify-content:space-between;align-items:center;padding:14px 16px">
           <div class="ob-section-title" style="margin-bottom:0">Records</div>
           <div class="ob-actions">
-            <button class="ob-btn ob-btn-ghost ob-btn-sm" onClick={refetch}>↺ Refresh</button>
+            <button class="ob-btn ob-btn-ghost ob-btn-sm" onClick={refresh}>↺ Refresh</button>
             <button class="ob-btn ob-btn-primary ob-btn-sm" onClick={() => setShowNew(true)}>+ New record</button>
           </div>
         </div>
@@ -847,8 +850,8 @@ function CollectionPanel({ def, onEdit, onDelete, onRefresh }: {
         )}
       </div>
 
-      {showNew    && <RecordModal collection={def.name} fields={def.fields} onClose={() => setShowNew(false)} onSave={refetch} />}
-      {editRecord && <RecordModal collection={def.name} fields={def.fields} record={editRecord} onClose={() => setEditRecord(null)} onSave={refetch} />}
+      {showNew    && <RecordModal collection={def.name} fields={def.fields} onClose={() => setShowNew(false)} onSave={refresh} />}
+      {editRecord && <RecordModal collection={def.name} fields={def.fields} record={editRecord} onClose={() => setEditRecord(null)} onSave={refresh} />}
     </div>
   )
 }
@@ -871,7 +874,8 @@ function Collections({ pathname, navigate }: { pathname: string; navigate: (to: 
     catch (e: any) { alert(e.message) }
   }
 
-  if (loading) return <Spinner />
+  // Spinner only on first load — a refetch must not unmount the open panel (it would reset its page)
+  if (loading && !cols) return <Spinner />
   if (error)   return <Err msg={error} />
 
   return (
