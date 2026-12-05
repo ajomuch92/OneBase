@@ -12,9 +12,10 @@ const authLimiter = rateLimiter({
 })
 
 authRouter.post('/register', authLimiter, async (c) => {
-  const { email, password, role } = await c.req.json<any>()
+  // Never take `role` from this public endpoint — admins assign roles via /admin/api/users.
+  const { email, password } = await c.req.json<any>()
   if (!email || !password) return c.json({ error: 'email and password required' }, 400)
-  const user = await authService.register(email, password, role)
+  const user = await authService.register(email, password)
   return c.json({ user }, 201)
 })
 

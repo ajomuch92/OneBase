@@ -9,11 +9,14 @@ export interface RateLimitOptions {
 interface Bucket { count: number; resetAt: number }
 
 function defaultKey(c: Context): string {
-  // Trust a proxy-set header first (typical deployment behind nginx/Cloudflare/etc.)
-  const forwarded = c.req.header('x-forwarded-for')
-  if (forwarded) return forwarded.split(',')[0]!.trim()
-  const real = c.req.header('x-real-ip')
-  if (real) return real
+  // These headers are client-supplied unless a proxy overwrites them, so
+  // only honour them when the operator says there is one in front.
+  if (process.env.ONEBASE_TRUST_PROXY === 'true') {
+    const forwarded = c.req.header('x-forwarded-for')
+    if (forwarded) return forwarded.split(',')[0]!.trim()
+    const real = c.req.header('x-real-ip')
+    if (real) return real
+  }
   // Bun.serve() hands the live server instance to Hono via the fetch() env
   // argument (see src/cli/index.ts), which surfaces here as c.env.
   const server = (c.env as any)?.server

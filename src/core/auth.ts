@@ -2,7 +2,21 @@ import { getDB } from './db.ts'
 import { sign, verify } from 'jsonwebtoken'
 import { hash, compare } from 'bcryptjs'
 
-const JWT_SECRET     = process.env.ONEBASE_JWT_SECRET ?? 'change-me-in-production'
+// No usable ONEBASE_JWT_SECRET (unset, or still the .env.example placeholder)
+// → generate one once and keep it in the DB, so tokens are never signed with
+// a publicly known value and still survive restarts.
+let _secret: Promise<string> | null = null
+function jwtSecret(): Promise<string> {
+  return _secret ??= (async () => {
+    const env = process.env.ONEBASE_JWT_SECRET
+    if (env && env !== 'change-me-in-production') return env
+    const db  = getDB()
+    const key = 'system:jwt_secret'
+    await db.insertIgnore('_ob_plugin_store', ['store_key', 'value'],
+      [key, Buffer.from(crypto.getRandomValues(new Uint8Array(48))).toString('base64')])
+    return (await db.get<{ value: string }>('SELECT value FROM _ob_plugin_store WHERE store_key = ?', [key]))!.value
+  })()
+}
 const JWT_EXPIRES_IN = '7d'
 const BCRYPT_ROUNDS  = 12
 
@@ -41,7 +55,7 @@ export const authService = {
   async createTokens(user: any): Promise<AuthTokens> {
     const db        = getDB()
     const expiresAt = new Date(Date.now() + 7 * 86400000).toISOString()
-    const token     = sign({ sub: user.id, email: user.email, role: user.role }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN })
+    const token     = sign({ sub: user.id, email: user.email, role: user.role }, await jwtSecret(), { expiresIn: JWT_EXPIRES_IN })
     await db.run('INSERT INTO _ob_sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)',
       [crypto.randomUUID(), user.id, token, expiresAt])
     return { token, expiresAt, user: { id: user.id, email: user.email, role: user.role, verified: !!user.verified } }
@@ -50,7 +64,8 @@ export const authService = {
   async verifyToken(token: string): Promise<AuthUser> {
     const db = getDB()
     let payload: any
-    try { payload = verify(token, JWT_SECRET) } catch { throw new Error('Invalid or expired token') }
+    const secret = await jwtSecret()
+    try { payload = verify(token, secret) } catch { throw new Error('Invalid or expired token') }
     const session = await db.get('SELECT id FROM _ob_sessions WHERE token = ? AND expires_at > ?',
       [token, new Date().toISOString()])
     if (!session) throw new Error('Session expired or revoked')
