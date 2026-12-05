@@ -2,8 +2,8 @@ import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { logger } from 'hono/logger'
 import { secureHeaders } from 'hono/secure-headers'
-import { extractAuth, requireAuth } from './auth.ts'
-import { getCollection, listStoredCollections, expandRecords } from './collections.ts'
+import { extractAuth, authService } from './auth.ts'
+import { getCollection, expandRecords, parsePage } from './collections.ts'
 import { getDB } from './db.ts'
 import { realtimeService } from './realtime.ts'
 import { permissionEngine } from './permissions.ts'
@@ -14,7 +14,7 @@ import { authRouter } from '../api/rest.ts'
 import { adminRouter } from '../api/admin/index.ts'
 
 export function createApp() {
-  const app = new Hono<{ Variables: { server: any } }>()
+  const app = new Hono<{ Bindings: { server: any } }>()
 
   app.use('*', logger())
   app.use('*', secureHeaders())
@@ -43,12 +43,16 @@ export function createApp() {
   // WebSocket upgrade — needs access to the Bun server instance
   // which is injected via middleware after server starts
   app.get('/realtime', async (c) => {
-    const server = c.get('server')
-    const auth   = await extractAuth(c.req.raw)
-    const upgraded = realtimeService.upgrade(c.req.raw, server, auth)
+    let auth = await extractAuth(c.req.raw)
+    // Browsers can't set headers on a WebSocket, so the SDK sends `?token=`.
+    const qToken = c.req.query('token')
+    if (!auth && qToken) {
+      try { auth = { user: await authService.verifyToken(qToken), token: qToken } } catch {}
+    }
+    const upgraded = realtimeService.upgrade(c.req.raw, c.env.server, auth)
     if (!upgraded) return c.text('WebSocket upgrade failed', 400)
-    // Bun handles the response after upgrade — return empty response
-    return new Response(null, { status: 101 })
+    // Bun has taken over the socket — it expects no Response after an upgrade.
+    return undefined as unknown as Response
   })
 
   const api = new Hono()
@@ -80,8 +84,7 @@ function registerCollectionRoutes(api: Hono) {
     const auth = await extractAuth(c.req.raw)
     await permissionEngine.assert('users', 'list', auth?.user ?? null)
     const qs     = c.req.query()
-    const limit  = Math.min(Number(qs.limit ?? 50), 500)
-    const offset = Number(qs.offset ?? 0)
+    const { limit, offset } = parsePage(qs.limit, qs.offset)
     const db     = getDB()
     const items  = await db.query(
       'SELECT id, email, role, verified, created_at FROM _ob_users ORDER BY created_at DESC LIMIT ? OFFSET ?',
@@ -109,8 +112,7 @@ function registerCollectionRoutes(api: Hono) {
     const auth = await extractAuth(c.req.raw)
     await permissionEngine.assert(name, 'list', auth?.user ?? null)
     const qs     = c.req.query()
-    const limit  = Math.min(Number(qs.limit ?? 50), 500)
-    const offset = Number(qs.offset ?? 0)
+    const { limit, offset } = parsePage(qs.limit, qs.offset)
     const sort   = qs.sort ?? 'created_at'
     const order  = (qs.order === 'asc' ? 'asc' : 'desc') as 'asc' | 'desc'
     const filter: Record<string, unknown> = {}
@@ -167,7 +169,7 @@ function registerCollectionRoutes(api: Hono) {
     await permissionEngine.assert(collection, 'delete', auth?.user ?? null, existing)
     const ctx: HookContext = { userId: auth?.user.id, role: auth?.user.role, collection }
     await getCollection(collection).delete(id, ctx)
-    realtimeService.broadcast(collection, 'delete', { id })
+    realtimeService.broadcast(collection, 'delete', { id }, existing)
     return c.json({ ok: true })
   })
 
@@ -178,6 +180,7 @@ function registerCollectionRoutes(api: Hono) {
     if (!existing) return c.json({ error: 'Not found' }, 404)
     await permissionEngine.assert(collection, 'upload', auth?.user ?? null, existing)
     const field = c.req.query('field')
+    if (field) await getCollection(collection).assertColumns([field])  // before anything hits disk
     const files = await uploadService.handleUpload(c.req.raw, { collection, recordId: id, field, userId: auth?.user.id })
     if (field && files[0]) {
       const ctx: HookContext = { userId: auth?.user.id, role: auth?.user.role, collection }

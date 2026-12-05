@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import { extractAuth, requireAdmin } from '../../core/auth.ts'
 import {
-  getAllCollectionDefs, getCollection,
+  parsePage,
   createCollection, updateCollection, deleteCollection, listStoredCollections,
 } from '../../core/collections.ts'
 import { realtimeService } from '../../core/realtime.ts'
@@ -165,8 +165,7 @@ adminRouter.get('/api/collections/:name/records', async (c) => {
   const auth = await extractAuth(c.req.raw)
   requireAdmin(auth)
   const name   = c.req.param('name')
-  const limit  = Math.min(Number(c.req.query('limit')  ?? 20), 500)
-  const offset = Number(c.req.query('offset') ?? 0)
+  const { limit, offset } = parsePage(c.req.query('limit'), c.req.query('offset'), 20)
   try {
     const db       = getDB()
     const items    = await db.query(`SELECT * FROM ${db.quoteIdent(name)} ORDER BY created_at DESC LIMIT ? OFFSET ?`, [limit, offset])
@@ -260,8 +259,7 @@ adminRouter.delete('/api/collections/:name/indexes/:indexName', async (c) => {
 adminRouter.get('/api/users', async (c) => {
   const auth = await extractAuth(c.req.raw)
   requireAdmin(auth)
-  const limit  = Math.min(Number(c.req.query('limit') ?? 50), 500)
-  const offset = Number(c.req.query('offset') ?? 0)
+  const { limit, offset } = parsePage(c.req.query('limit'), c.req.query('offset'))
   const db        = getDB()
   const items     = await db.query('SELECT id, email, role, verified, created_at FROM _ob_users ORDER BY created_at DESC LIMIT ? OFFSET ?', [limit, offset])
   const totalRow  = await db.get<{ c: number }>('SELECT COUNT(*) as c FROM _ob_users')

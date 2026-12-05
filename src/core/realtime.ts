@@ -1,10 +1,11 @@
-import type { AuthContext } from './auth.ts'
+import type { AuthContext, AuthUser } from './auth.ts'
+import { permissionEngine } from './permissions.ts'
 
 type EventType = 'create' | 'update' | 'delete'
 
 interface Subscriber {
   socket:      any
-  userId?:     string
+  user:        AuthUser | null
   collections: Set<string>
 }
 
@@ -13,10 +14,10 @@ class RealtimeService {
 
   // Called from Bun.serve websocket.open handler
   onOpen(ws: any) {
-    const { id, userId, collections } = ws.data as {
-      id: string; userId?: string; collections: string[]
+    const { id, user, collections } = ws.data as {
+      id: string; user: AuthUser | null; collections: string[]
     }
-    this.subs.set(id, { socket: ws, userId, collections: new Set(collections) })
+    this.subs.set(id, { socket: ws, user, collections: new Set(collections) })
     ws.send(JSON.stringify({ type: 'connected', id }))
   }
 
@@ -48,15 +49,21 @@ class RealtimeService {
     const id          = crypto.randomUUID()
 
     return server.upgrade(req, {
-      data: { id, userId: auth?.user.id ?? null, collections },
+      data: { id, user: auth?.user ?? null, collections },
     })
   }
 
-  broadcast(collection: string, event: EventType, record: unknown) {
+  // Each subscriber only receives records it could `read` over REST.
+  // `checkRecord` is the full record for permission rules when the payload
+  // itself is trimmed (delete events only send `{ id }`).
+  async broadcast(collection: string, event: EventType, record: unknown, checkRecord: unknown = record) {
     const msg = JSON.stringify({ collection, event, record })
     for (const sub of this.subs.values()) {
       if (sub.collections.size === 0 || sub.collections.has(collection)) {
-        try { sub.socket.send(msg) } catch {}
+        try {
+          await permissionEngine.assert(collection, 'read', sub.user, checkRecord as any)
+          sub.socket.send(msg)
+        } catch {}
       }
     }
   }

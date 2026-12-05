@@ -58,8 +58,9 @@ export const PRESETS = {
   ADMIN_ONLY:  { list: 'admin',  read: 'admin',  create: 'admin',  update: 'admin',  delete: 'admin'  } as CollectionPermissions,
   PRIVATE:     { list: 'auth',   read: 'auth',   create: 'auth',   update: 'auth',   delete: 'auth'   } as CollectionPermissions,
   OWNER(ownerField = 'authorId'): CollectionPermissions {
-    const ownerOrAdmin = ({ user, record }: RuleContext) =>
-      !!user && (user.role === 'admin' || record?.[ownerField] === user.id)
+    const ownerOrAdmin = ({ user, record, data }: RuleContext) =>
+      !!user && (user.role === 'admin' ||
+        (record?.[ownerField] === user.id && (data?.[ownerField] === undefined || data[ownerField] === user.id)))
     return { list: 'auth', read: 'auth', create: 'auth', update: ownerOrAdmin, delete: ownerOrAdmin }
   },
 }

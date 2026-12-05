@@ -147,7 +147,7 @@ export async function syncCollectionsWithDiff(defs: CollectionDefinition[]): Pro
             .map(o => `  - ${o.type}: ${o.column}`).join('\n') +
           '\n  Set ONEBASE_ALLOW_DESTRUCTIVE=true to apply.'
         )
-        if (!process.env.ONEBASE_ALLOW_DESTRUCTIVE) {
+        if (process.env.ONEBASE_ALLOW_DESTRUCTIVE !== 'true') {
           plan.ops = plan.ops.filter(o => o.type !== 'drop_column' && o.type !== 'modify_column')
         }
       }

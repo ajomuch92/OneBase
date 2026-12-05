@@ -3,6 +3,7 @@ import type { CollectionSchemaJSON, FieldDefinition } from './db.ts'
 import type { CollectionPermissions } from './permissions.ts'
 import { permissionEngine } from './permissions.ts'
 import type { AuthUser } from './auth.ts'
+import { pluginRunner } from '../plugins/loader.ts'
 
 export interface CollectionRecord {
   id: string; [key: string]: unknown; created_at: string; updated_at: string
@@ -32,6 +33,25 @@ export interface CollectionDefinition {
 }
 
 const registry = new Map<string, CollectionDefinition>()
+
+const SYSTEM_COLS = ['id', 'created_at', 'updated_at']
+const IDENT_RE    = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+function assertFieldNames(schema: CollectionSchemaJSON) {
+  for (const f of Object.keys(schema?.fields ?? {})) {
+    if (!IDENT_RE.test(f)) throw new Error(`Invalid field name "${f}"`)
+  }
+}
+
+/** Clamps untrusted `limit`/`offset` query values (NaN, negatives, huge). */
+export function parsePage(limit: unknown, offset: unknown, defaultLimit = 50) {
+  const l = Math.trunc(Number(limit ?? defaultLimit))
+  const o = Math.trunc(Number(offset ?? 0))
+  return {
+    limit:  Number.isFinite(l) && l > 0 ? Math.min(l, 500) : defaultLimit,
+    offset: Number.isFinite(o) && o > 0 ? o : 0,
+  }
+}
 
 export function defineCollection(def: CollectionDefinition): CollectionDefinition {
   registry.set(def.name, def)
@@ -65,6 +85,7 @@ export async function createCollection(name: string, schema: CollectionSchemaJSO
   const db = getDB()
   if (await db.tableExists(name)) throw new Error(`Collection "${name}" already exists`)
   if (!/^[a-z][a-z0-9_]*$/.test(name)) throw new Error('Name must be lowercase letters, numbers, underscores')
+  assertFieldNames(schema)
   await db.createTable(name, schema.fields)
   await db.run('INSERT INTO _ob_collections (id, name, schema) VALUES (?, ?, ?)',
     [crypto.randomUUID(), name, JSON.stringify(schema)])
@@ -72,6 +93,7 @@ export async function createCollection(name: string, schema: CollectionSchemaJSO
 
 export async function updateCollection(name: string, newSchema: CollectionSchemaJSON) {
   const db = getDB()
+  assertFieldNames(newSchema)
   await applyDiff(name, newSchema)
   await db.run(`UPDATE _ob_collections SET schema = ?, updated_at = ${db.nowSQL()} WHERE name = ?`,
     [JSON.stringify(newSchema), name])
@@ -104,7 +126,7 @@ async function applyDiff(tableName: string, desired: CollectionSchemaJSON) {
     }
   }
 
-  if (process.env.ONEBASE_ALLOW_DESTRUCTIVE) {
+  if (process.env.ONEBASE_ALLOW_DESTRUCTIVE === 'true') {
     for (const col of live.keys()) {
       if (!SYSTEM.has(col) && !desired.fields[col]) {
         await db.dropColumn(tableName, col)
@@ -166,16 +188,37 @@ export class CollectionService {
     return registry.get(this.name)
   }
 
-  // Verify the table actually exists before any operation
+  // Only names registered as collections are reachable — a bare "does the
+  // table exist" check would also expose `_ob_users`, `_ob_sessions`, etc.
   private async assertExists() {
-    if (!(await this.db.tableExists(this.name))) {
+    const known = registry.has(this.name) ||
+      !!(await this.db.get('SELECT name FROM _ob_collections WHERE name = ?', [this.name]))
+    if (!known || !(await this.db.tableExists(this.name))) {
       throw new Error(`Collection "${this.name}" not found`)
     }
+  }
+
+  // Column names are interpolated into SQL, so every one that comes from a
+  // request (filter keys, sort, body keys, upload field) must be a real field.
+  async assertColumns(cols: string[], allowSystem = false) {
+    const fields = await getFieldsForCollection(this.name)
+    for (const c of cols) {
+      const ok = IDENT_RE.test(c) && (Object.hasOwn(fields, c) || (allowSystem && SYSTEM_COLS.includes(c)))
+      if (!ok) throw new Error(`Unknown field "${c}"`)
+    }
+  }
+
+  // Clients can't set id/created_at/updated_at; anything else must be a field.
+  private async cleanPayload(payload: Record<string, unknown>) {
+    for (const k of SYSTEM_COLS) delete payload[k]
+    await this.assertColumns(Object.keys(payload))
+    return payload
   }
 
   async list(opts: QueryOptions = {}): Promise<CollectionRecord[]> {
     await this.assertExists()
     const { filter = {}, sort = 'created_at', order = 'desc', limit = 50, offset = 0 } = opts
+    await this.assertColumns([...Object.keys(filter), sort], true)
     const params: unknown[] = []
     let q = `SELECT * FROM ${this.name}`
     const where = Object.entries(filter).map(([k, v]) => { params.push(v); return `${k} = ?` })
@@ -189,6 +232,7 @@ export class CollectionService {
 
   async count(filter: Record<string, unknown> = {}): Promise<number> {
     await this.assertExists()
+    await this.assertColumns(Object.keys(filter), true)
     const params: unknown[] = []
     let q = `SELECT COUNT(*) as c FROM ${this.name}`
     const where = Object.entries(filter).map(([k, v]) => { params.push(v); return `${k} = ?` })
@@ -207,6 +251,8 @@ export class CollectionService {
   async create(data: Record<string, unknown>, ctx: HookContext): Promise<CollectionRecord> {
     await this.assertExists()
     let payload = this.def?.hooks?.beforeCreate ? await this.def.hooks.beforeCreate({ ...data }, ctx) : { ...data }
+    await pluginRunner.runHook('beforeCreate', this.name, payload, ctx)
+    payload = await this.cleanPayload(payload)
     const id     = crypto.randomUUID()
     const now    = new Date().toISOString()
     const row    = { ...payload, id, created_at: now, updated_at: now }
@@ -217,12 +263,15 @@ export class CollectionService {
     await this.db.run(`INSERT INTO ${this.name} (${cols}) VALUES (${ph})`, Object.values(dbRow))
     const record = (await this.getById(id))!
     if (this.def?.hooks?.afterCreate) await this.def.hooks.afterCreate(record, ctx)
+    await pluginRunner.runHook('afterCreate', this.name, record, ctx)
     return record
   }
 
   async update(id: string, data: Record<string, unknown>, ctx: HookContext): Promise<CollectionRecord> {
     await this.assertExists()
     let payload = this.def?.hooks?.beforeUpdate ? await this.def.hooks.beforeUpdate(id, { ...data }, ctx) : { ...data }
+    await pluginRunner.runHook('beforeUpdate', this.name, payload, ctx)
+    payload = await this.cleanPayload(payload)
     const row    = { ...payload, updated_at: new Date().toISOString() }
     const fields = await getFieldsForCollection(this.name)
     const dbRow  = serializeRow(fields, row)
@@ -230,14 +279,17 @@ export class CollectionService {
     await this.db.run(`UPDATE ${this.name} SET ${set} WHERE id = ?`, [...Object.values(dbRow), id])
     const record = (await this.getById(id))!
     if (this.def?.hooks?.afterUpdate) await this.def.hooks.afterUpdate(record, ctx)
+    await pluginRunner.runHook('afterUpdate', this.name, record, ctx)
     return record
   }
 
   async delete(id: string, ctx: HookContext): Promise<void> {
     await this.assertExists()
     if (this.def?.hooks?.beforeDelete) await this.def.hooks.beforeDelete(id, ctx)
+    await pluginRunner.runHook('beforeDelete', this.name, { id }, ctx)
     await this.db.run(`DELETE FROM ${this.name} WHERE id = ?`, [id])
     if (this.def?.hooks?.afterDelete) await this.def.hooks.afterDelete(id, ctx)
+    await pluginRunner.runHook('afterDelete', this.name, { id }, ctx)
   }
 }
 
