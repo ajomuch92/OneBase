@@ -2,6 +2,21 @@
   "name": "@ajomuch92/onebase",
   "version": "0.1.0",
   "description": "Backend as a Service — TypeScript first, single binary",
+  "keywords": [
+    "backend",
+    "baas",
+    "bun",
+    "hono",
+    "rest-api",
+    "realtime",
+    "auth",
+    "sqlite",
+    "postgres",
+    "mysql",
+    "admin-ui",
+    "typescript",
+    "pocketbase"
+  ],
   "license": "MIT",
   "publishConfig": {
     "access": "public"
