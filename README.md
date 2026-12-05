@@ -283,7 +283,11 @@ OneBase info               # List collections and plugins
 OneBase start --port 8080  # Custom port
 OneBase start --db /data/app.db  # Custom DB path
 OneBase start --jobs ./jobs       # Custom cron jobs directory (default ./jobs)
+OneBase --help             # List every command and option (also: -h, help)
 ```
+
+From a checkout, without building the binary, run the same commands as
+`bun run src/cli/index.ts <command>` — e.g. `bun run src/cli/index.ts --help`.
 
 ## OpenAPI
 

@@ -28,12 +28,33 @@ const { values, positionals } = parseArgs({
     schema: { type: 'string', default: './schema' },
     jobs:   { type: 'string', default: './jobs' },
     output: { type: 'string', short: 'o' },  // default depends on the command
-    help:   { type: 'boolean', default: false },
+    help:   { type: 'boolean', short: 'h', default: false },
   },
   allowPositionals: true,
 })
 
 const command = positionals[0] ?? 'start'
+
+if (values.help || command === 'help') {
+  console.log(`Usage: onebase [command] [options]
+
+Commands:
+  start      Start the server (default)
+  migrate    Sync the schema to the database
+  info       List collections, plugins and cron jobs
+  generate   Generate the typed SDK
+  openapi    Generate the OpenAPI spec
+
+Options:
+  -p, --port <port>    Port to listen on (default 3000)
+      --host <host>    Host to bind (default 0.0.0.0)
+      --db <path>      SQLite file (default ./onebase.db)
+      --schema <dir>   Collections directory (default ./schema)
+      --jobs <dir>     Cron jobs directory (default ./jobs)
+  -o, --output <file>  Output of generate (./sdk/index.ts) or openapi (./openapi.json)
+  -h, --help           Show this help`)
+  process.exit(0)
+}
 
 // Dynamically imports every .ts/.js file in `dir` — used for both
 // `schema/` (defineCollection/definePermissions) and `jobs/`
