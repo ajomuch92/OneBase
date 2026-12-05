@@ -275,19 +275,22 @@ generates a random secret on first start and keeps it in the database.
 ## CLI
 
 ```bash
-OneBase start              # Start server
-OneBase generate           # Generate SDK (-o ./sdk/index.ts)
-OneBase openapi            # Generate OpenAPI spec (-o ./openapi.json)
-OneBase migrate            # Sync schema to DB
-OneBase info               # List collections and plugins
-OneBase start --port 8080  # Custom port
-OneBase start --db /data/app.db  # Custom DB path
-OneBase start --jobs ./jobs       # Custom cron jobs directory (default ./jobs)
-OneBase --help             # List every command and option (also: -h, help)
+onebase start              # Start server
+onebase generate           # Generate SDK (-o ./sdk/index.ts)
+onebase openapi            # Generate OpenAPI spec (-o ./openapi.json)
+onebase migrate            # Sync schema to DB
+onebase info               # List collections and plugins
+onebase start --port 8080  # Custom port
+onebase start --db /data/app.db  # Custom DB path
+onebase start --jobs ./jobs       # Custom cron jobs directory (default ./jobs)
+onebase --help             # List every command and option (also: -h, help)
 ```
 
-From a checkout, without building the binary, run the same commands as
-`bun run src/cli/index.ts <command>` — e.g. `bun run src/cli/index.ts --help`.
+`bun install` registers the `onebase` command for you (its `postinstall`
+runs `bun link`, which symlinks `~/.bun/bin/onebase` to this checkout), so
+it always runs your current source. It reads `schema/`, `jobs/`, `.env` and
+the SQLite file from the directory you run it in. To remove it: `bun unlink`.
+Without the link, the same commands work as `bun run src/cli/index.ts <command>`.
 
 ## OpenAPI
 
