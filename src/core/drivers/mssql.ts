@@ -1,5 +1,6 @@
 import sql from 'mssql'
 import type { DBAdapter, ColumnInfo, IndexInfo, FieldDefinition } from './types.ts'
+import { columnDefSQL } from './columns.ts'
 import type { DBConfig } from '../config.ts'
 
 // date/datetime stay plain strings (not native DATETIME2) for the same
@@ -127,11 +128,6 @@ export class MSSQLAdapter implements DBAdapter {
     }))
   }
 
-  async hasUniqueIndex(table: string, column: string): Promise<boolean> {
-    const indexes = await this.listIndexes(table)
-    return indexes.some(i => i.unique && i.columns.length === 1 && i.columns[0] === column)
-  }
-
   async listIndexes(table: string): Promise<IndexInfo[]> {
     const rows = await this.query<{ index_name: string; column_name: string; is_unique: boolean; key_ordinal: number }>(
       `SELECT i.name AS index_name, c.name AS column_name, i.is_unique AS is_unique, ic.key_ordinal AS key_ordinal
@@ -182,7 +178,7 @@ export class MSSQLAdapter implements DBAdapter {
 
   async addColumn(table: string, col: string, field: FieldDefinition): Promise<void> {
     // No "COLUMN" keyword on ADD in T-SQL (unlike MySQL/Postgres/SQLite).
-    await this.exec(`ALTER TABLE ${table} ADD ${this.columnDef(col, field)}`)
+    await this.exec(`ALTER TABLE ${table} ADD ${this.columnDef(col, field, true)}`)
   }
 
   async dropColumn(table: string, col: string): Promise<void> {
@@ -197,18 +193,6 @@ export class MSSQLAdapter implements DBAdapter {
       IF @cname IS NOT NULL EXEC('ALTER TABLE ${table} DROP CONSTRAINT ' + @cname)
       EXEC('ALTER TABLE ${table} DROP COLUMN ${col}')
     `)
-  }
-
-  async modifyColumnType(table: string, col: string, field: FieldDefinition): Promise<void> {
-    await this.exec(`ALTER TABLE ${table} ALTER COLUMN ${col} ${this.fieldTypeToSQL(field)}`)
-  }
-
-  async addUniqueIndex(table: string, col: string): Promise<void> {
-    await this.createIndex(table, `idx_${table}_${col}`, [col], true)
-  }
-
-  async dropUniqueIndex(table: string, col: string): Promise<void> {
-    await this.dropIndex(table, `idx_${table}_${col}`)
   }
 
   async insertIgnore(table: string, cols: string[], values: unknown[]): Promise<void> {
@@ -234,12 +218,8 @@ export class MSSQLAdapter implements DBAdapter {
     )
   }
 
-  private columnDef(col: string, field: FieldDefinition): string {
-    const type    = this.fieldTypeToSQL(field)
-    const notNull = field.required ? ' NOT NULL' : ''
-    const unique  = field.unique   ? ' UNIQUE'   : ''
-    const dflt    = field.default !== undefined ? ` DEFAULT ${JSON.stringify(field.default)}` : ''
-    return `${col} ${type}${notNull}${unique}${dflt}`
+  private columnDef(col: string, field: FieldDefinition, adding = false): string {
+    return columnDefSQL(col, this.fieldTypeToSQL(field), field, adding)
   }
 
   async bootstrapSystemTables(): Promise<void> {

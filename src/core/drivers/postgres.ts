@@ -1,5 +1,6 @@
 import pg from 'pg'
 import type { DBAdapter, ColumnInfo, IndexInfo, FieldDefinition } from './types.ts'
+import { columnDefSQL } from './columns.ts'
 import type { DBConfig } from '../config.ts'
 
 // By default node-postgres parses TIMESTAMP/TIMESTAMPTZ columns into JS Date
@@ -7,6 +8,8 @@ import type { DBConfig } from '../config.ts'
 // SQLite/MySQL hand back), so force these OIDs to pass through as strings.
 pg.types.setTypeParser(1114 /* timestamp */,   (v: string) => v)
 pg.types.setTypeParser(1184 /* timestamptz */, (v: string) => v)
+// COUNT(*) is int8, which pg hands back as a string by default.
+pg.types.setTypeParser(20 /* int8 */, Number)
 
 const TYPE_MAP: Record<FieldDefinition['type'], string> = {
   string: 'TEXT', text: 'TEXT', number: 'DOUBLE PRECISION',
@@ -21,19 +24,19 @@ function toPositional(sql: string): string {
 
 export class PostgresAdapter implements DBAdapter {
   readonly dialect = 'postgres' as const
-  private client: pg.Client | null = null
+  private pool: pg.Pool | null = null
 
   constructor(private config: DBConfig) {}
 
-  private get c(): pg.Client {
-    if (!this.client) throw new Error('PostgresAdapter not connected. Call connect() first.')
-    return this.client
+  private get c(): pg.Pool {
+    if (!this.pool) throw new Error('PostgresAdapter not connected. Call connect() first.')
+    return this.pool
   }
 
   async connect(): Promise<void> {
-    this.client = this.config.url
-      ? new pg.Client({ connectionString: this.config.url, ssl: this.config.ssl ? { rejectUnauthorized: false } : undefined })
-      : new pg.Client({
+    this.pool = this.config.url
+      ? new pg.Pool({ connectionString: this.config.url, ssl: this.config.ssl ? { rejectUnauthorized: false } : undefined })
+      : new pg.Pool({
           host:     this.config.host,
           port:     this.config.port,
           user:     this.config.user,
@@ -41,12 +44,15 @@ export class PostgresAdapter implements DBAdapter {
           database: this.config.database,
           ssl:      this.config.ssl ? { rejectUnauthorized: false } : undefined,
         })
-    await this.client.connect()
+    // An idle pooled client can error (server restart, network blip) — without
+    // a listener that's an uncaught exception; the pool replaces it anyway.
+    this.pool.on('error', err => console.error('[db] idle postgres client error:', err.message))
+    await this.pool.query('SELECT 1')  // fail fast on bad credentials/host
   }
 
   async close(): Promise<void> {
-    await this.client?.end()
-    this.client = null
+    await this.pool?.end()
+    this.pool = null
   }
 
   async query<T = any>(sql: string, params: unknown[] = []): Promise<T[]> {
@@ -111,11 +117,6 @@ export class PostgresAdapter implements DBAdapter {
     }))
   }
 
-  async hasUniqueIndex(table: string, column: string): Promise<boolean> {
-    const indexes = await this.listIndexes(table)
-    return indexes.some(i => i.unique && i.columns.length === 1 && i.columns[0] === column)
-  }
-
   async listIndexes(table: string): Promise<IndexInfo[]> {
     // `unnest(ix.indkey) WITH ORDINALITY` preserves the index's own column
     // order (which for composite indexes differs from the table's column
@@ -136,7 +137,7 @@ export class PostgresAdapter implements DBAdapter {
   }
 
   async createIndex(table: string, name: string, columns: string[], unique: boolean): Promise<void> {
-    await this.exec(`CREATE ${unique ? 'UNIQUE ' : ''}INDEX IF NOT EXISTS ${name} ON ${table}(${columns.join(', ')})`)
+    await this.exec(`CREATE ${unique ? 'UNIQUE ' : ''}INDEX IF NOT EXISTS ${name} ON ${this.quoteIdent(table)}(${columns.map(c => this.quoteIdent(c)).join(', ')})`)
   }
 
   async dropIndex(table: string, name: string): Promise<void> {
@@ -145,7 +146,7 @@ export class PostgresAdapter implements DBAdapter {
 
   async createTable(name: string, fields: Record<string, FieldDefinition>): Promise<void> {
     const cols = Object.entries(fields).map(([col, field]) => this.columnDef(col, field)).join(',\n')
-    await this.exec(`CREATE TABLE IF NOT EXISTS ${name} (
+    await this.exec(`CREATE TABLE IF NOT EXISTS ${this.quoteIdent(name)} (
       id         TEXT PRIMARY KEY,
       ${cols}${cols ? ',' : ''}
       created_at TEXT NOT NULL,
@@ -154,28 +155,15 @@ export class PostgresAdapter implements DBAdapter {
   }
 
   async dropTable(name: string): Promise<void> {
-    await this.exec(`DROP TABLE IF EXISTS ${name}`)
+    await this.exec(`DROP TABLE IF EXISTS ${this.quoteIdent(name)}`)
   }
 
   async addColumn(table: string, col: string, field: FieldDefinition): Promise<void> {
-    await this.exec(`ALTER TABLE ${table} ADD COLUMN ${this.columnDef(col, field)}`)
+    await this.exec(`ALTER TABLE ${this.quoteIdent(table)} ADD COLUMN ${this.columnDef(col, field, true)}`)
   }
 
   async dropColumn(table: string, col: string): Promise<void> {
-    await this.exec(`ALTER TABLE ${table} DROP COLUMN ${col}`)
-  }
-
-  async modifyColumnType(table: string, col: string, field: FieldDefinition): Promise<void> {
-    const type = this.fieldTypeToSQL(field)
-    await this.exec(`ALTER TABLE ${table} ALTER COLUMN ${col} TYPE ${type} USING ${col}::${type}`)
-  }
-
-  async addUniqueIndex(table: string, col: string): Promise<void> {
-    await this.createIndex(table, `idx_${table}_${col}`, [col], true)
-  }
-
-  async dropUniqueIndex(table: string, col: string): Promise<void> {
-    await this.dropIndex(table, `idx_${table}_${col}`)
+    await this.exec(`ALTER TABLE ${this.quoteIdent(table)} DROP COLUMN ${this.quoteIdent(col)}`)
   }
 
   async insertIgnore(table: string, cols: string[], values: unknown[]): Promise<void> {
@@ -191,12 +179,8 @@ export class PostgresAdapter implements DBAdapter {
     )
   }
 
-  private columnDef(col: string, field: FieldDefinition): string {
-    const type    = this.fieldTypeToSQL(field)
-    const notNull = field.required ? ' NOT NULL' : ''
-    const unique  = field.unique   ? ' UNIQUE'   : ''
-    const dflt    = field.default !== undefined ? ` DEFAULT ${JSON.stringify(field.default)}` : ''
-    return `${col} ${type}${notNull}${unique}${dflt}`
+  private columnDef(col: string, field: FieldDefinition, adding = false): string {
+    return columnDefSQL(this.quoteIdent(col), this.fieldTypeToSQL(field), field, adding)
   }
 
   async bootstrapSystemTables(): Promise<void> {

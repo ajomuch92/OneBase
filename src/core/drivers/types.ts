@@ -14,6 +14,17 @@ export interface FieldDefinition {
   unique?:     boolean
   collection?: string
   multiple?:   boolean
+  // ── Validation (checked by the API on create/update) ──
+  /** Minimum value for `number`, minimum length for `string`/`text`. */
+  min?:        number
+  /** Maximum value for `number`, maximum length for `string`/`text`. */
+  max?:        number
+  /** Regular expression source a `string`/`text` value must match. */
+  pattern?:    string
+  /** Allowed values for a `string`/`text` field. */
+  enum?:       string[]
+  /** Never returned by the API (REST, expand, realtime) to non-admins, and not filterable/sortable by them. */
+  hidden?:     boolean
 }
 
 export interface CollectionSchemaJSON {
@@ -62,14 +73,10 @@ export interface DBAdapter {
   fieldTypeToSQL(field: FieldDefinition): string
   tableExists(name: string): Promise<boolean>
   getColumns(name: string): Promise<ColumnInfo[]>
-  hasUniqueIndex(table: string, column: string): Promise<boolean>
   createTable(name: string, fields: Record<string, FieldDefinition>): Promise<void>
   dropTable(name: string): Promise<void>
   addColumn(table: string, col: string, field: FieldDefinition): Promise<void>
   dropColumn(table: string, col: string): Promise<void>
-  modifyColumnType(table: string, col: string, field: FieldDefinition): Promise<void>
-  addUniqueIndex(table: string, col: string): Promise<void>
-  dropUniqueIndex(table: string, col: string): Promise<void>
 
   // ── General-purpose index management (arbitrary name/columns/uniqueness,
   //    used by the admin UI's Indexes panel) ──────────────────────────────

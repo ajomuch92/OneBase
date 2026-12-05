@@ -1,5 +1,6 @@
 import mysql from 'mysql2/promise'
 import type { DBAdapter, ColumnInfo, IndexInfo, FieldDefinition } from './types.ts'
+import { columnDefSQL } from './columns.ts'
 import type { DBConfig } from '../config.ts'
 
 const TYPE_MAP: Record<FieldDefinition['type'], string> = {
@@ -10,11 +11,11 @@ const TYPE_MAP: Record<FieldDefinition['type'], string> = {
 
 export class MySQLAdapter implements DBAdapter {
   readonly dialect = 'mysql' as const
-  private conn: mysql.Connection | null = null
+  private conn: mysql.Pool | null = null
 
   constructor(private config: DBConfig) {}
 
-  private get c(): mysql.Connection {
+  private get c(): mysql.Pool {
     if (!this.conn) throw new Error('MySQLAdapter not connected. Call connect() first.')
     return this.conn
   }
@@ -24,8 +25,8 @@ export class MySQLAdapter implements DBAdapter {
     // strings instead of JS Date objects, matching the ISO-string shape
     // the rest of the app expects (see collections.ts, uploads.ts).
     this.conn = this.config.url
-      ? await mysql.createConnection({ uri: this.config.url, dateStrings: true })
-      : await mysql.createConnection({
+      ? mysql.createPool({ uri: this.config.url, dateStrings: true })
+      : mysql.createPool({
           host:     this.config.host,
           port:     this.config.port,
           user:     this.config.user,
@@ -34,6 +35,7 @@ export class MySQLAdapter implements DBAdapter {
           ssl:      this.config.ssl ? {} : undefined,
           dateStrings: true,
         })
+    await this.conn.query('SELECT 1')  // pools connect lazily — fail fast on bad credentials/host
   }
 
   async close(): Promise<void> {
@@ -103,11 +105,6 @@ export class MySQLAdapter implements DBAdapter {
     }))
   }
 
-  async hasUniqueIndex(table: string, column: string): Promise<boolean> {
-    const indexes = await this.listIndexes(table)
-    return indexes.some(i => i.unique && i.columns.length === 1 && i.columns[0] === column)
-  }
-
   async listIndexes(table: string): Promise<IndexInfo[]> {
     const rows = await this.query<{ INDEX_NAME: string; COLUMN_NAME: string; NON_UNIQUE: number; SEQ_IN_INDEX: number }>(
       `SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, SEQ_IN_INDEX
@@ -153,28 +150,16 @@ export class MySQLAdapter implements DBAdapter {
   }
 
   async addColumn(table: string, col: string, field: FieldDefinition): Promise<void> {
-    await this.exec(`ALTER TABLE ${table} ADD COLUMN ${this.columnDef(col, field)}`)
+    await this.exec(`ALTER TABLE ${table} ADD COLUMN ${this.columnDef(col, field, true)}`)
   }
 
   async dropColumn(table: string, col: string): Promise<void> {
     await this.exec(`ALTER TABLE ${table} DROP COLUMN ${col}`)
   }
 
-  async modifyColumnType(table: string, col: string, field: FieldDefinition): Promise<void> {
-    await this.exec(`ALTER TABLE ${table} MODIFY COLUMN ${col} ${this.fieldTypeToSQL(field)}`)
-  }
-
-  async addUniqueIndex(table: string, col: string): Promise<void> {
-    await this.createIndex(table, `idx_${table}_${col}`, [col], true)
-  }
-
-  async dropUniqueIndex(table: string, col: string): Promise<void> {
-    await this.dropIndex(table, `idx_${table}_${col}`)
-  }
-
   async insertIgnore(table: string, cols: string[], values: unknown[]): Promise<void> {
     const ph = cols.map(() => '?').join(', ')
-    await this.run(`INSERT IGNORE INTO ${table} (${cols.join(', ')}) VALUES (${ph})`, values)
+    await this.run(`INSERT IGNORE INTO ${table} (${cols.map(c => this.quoteIdent(c)).join(', ')}) VALUES (${ph})`, values)
   }
 
   async upsertKV(table: string, keyCol: string, valCol: string, key: string, value: string): Promise<void> {
@@ -185,12 +170,8 @@ export class MySQLAdapter implements DBAdapter {
     )
   }
 
-  private columnDef(col: string, field: FieldDefinition): string {
-    const type    = this.fieldTypeToSQL(field)
-    const notNull = field.required ? ' NOT NULL' : ''
-    const unique  = field.unique   ? ' UNIQUE'   : ''
-    const dflt    = field.default !== undefined ? ` DEFAULT ${JSON.stringify(field.default)}` : ''
-    return `${col} ${type}${notNull}${unique}${dflt}`
+  private columnDef(col: string, field: FieldDefinition, adding = false): string {
+    return columnDefSQL(col, this.fieldTypeToSQL(field), field, adding)
   }
 
   async bootstrapSystemTables(): Promise<void> {
@@ -208,7 +189,7 @@ export class MySQLAdapter implements DBAdapter {
     await this.exec(`CREATE TABLE IF NOT EXISTS _ob_sessions (
       id         VARCHAR(36) PRIMARY KEY,
       user_id    VARCHAR(36) NOT NULL,
-      token      VARCHAR(1024) NOT NULL UNIQUE,
+      token      VARCHAR(768) NOT NULL UNIQUE,
       expires_at VARCHAR(48) NOT NULL,
       created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
       FOREIGN KEY (user_id) REFERENCES _ob_users(id) ON DELETE CASCADE
@@ -217,7 +198,7 @@ export class MySQLAdapter implements DBAdapter {
     await this.exec(`CREATE TABLE IF NOT EXISTS _ob_collections (
       id         VARCHAR(36) PRIMARY KEY,
       name       VARCHAR(255) NOT NULL UNIQUE,
-      schema     LONGTEXT NOT NULL,
+      \`schema\` LONGTEXT NOT NULL,
       created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
       updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
     ) ENGINE=InnoDB`)

@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite'
 import type { DBAdapter, ColumnInfo, IndexInfo, FieldDefinition } from './types.ts'
+import { columnDefSQL } from './columns.ts'
 
 const TYPE_MAP: Record<FieldDefinition['type'], string> = {
   string: 'TEXT', text: 'TEXT', number: 'REAL',
@@ -36,12 +37,15 @@ export class SQLiteAdapter implements DBAdapter {
     this.db = null
   }
 
+  // `prepare()`, not `query()`: bun:sqlite caches `query()` statements along
+  // with their column list, so a cached `SELECT *` keeps returning the old
+  // columns after an ALTER TABLE (e.g. a field added from the admin UI).
   async query<T = any>(sql: string, params: unknown[] = []): Promise<T[]> {
-    return this.conn.query(sql).all(...(params as any[])) as T[]
+    return this.conn.prepare(sql).all(...(params as any[])) as T[]
   }
 
   async get<T = any>(sql: string, params: unknown[] = []): Promise<T | null> {
-    return (this.conn.query(sql).get(...(params as any[])) as T) ?? null
+    return (this.conn.prepare(sql).get(...(params as any[])) as T) ?? null
   }
 
   async run(sql: string, params: unknown[] = []): Promise<void> {
@@ -87,11 +91,6 @@ export class SQLiteAdapter implements DBAdapter {
     }))
   }
 
-  async hasUniqueIndex(table: string, column: string): Promise<boolean> {
-    const indexes = await this.listIndexes(table)
-    return indexes.some(i => i.unique && i.columns.length === 1 && i.columns[0] === column)
-  }
-
   async listIndexes(table: string): Promise<IndexInfo[]> {
     const indexes = this.conn.query(`PRAGMA index_list(${table})`).all() as { name: string; unique: number; origin: string }[]
     const result: IndexInfo[] = []
@@ -130,43 +129,11 @@ export class SQLiteAdapter implements DBAdapter {
   }
 
   async addColumn(table: string, col: string, field: FieldDefinition): Promise<void> {
-    this.conn.run(`ALTER TABLE ${table} ADD COLUMN ${this.columnDef(col, field)}`)
+    this.conn.run(`ALTER TABLE ${table} ADD COLUMN ${this.columnDef(col, field, true)}`)
   }
 
   async dropColumn(table: string, col: string): Promise<void> {
     this.conn.run(`ALTER TABLE ${table} DROP COLUMN ${col}`)
-  }
-
-  // SQLite can't ALTER COLUMN TYPE — recreate the table with the new type,
-  // copy rows across, swap names. Wrapped in a transaction for atomicity.
-  async modifyColumnType(table: string, col: string, field: FieldDefinition): Promise<void> {
-    const tmpName = `${table}_migration_tmp_${Date.now()}`
-    const schemaRow = this.conn.query(`SELECT sql FROM sqlite_master WHERE type='table' AND name=?`).get(table) as { sql: string } | null
-    if (!schemaRow) throw new Error(`Table "${table}" not found`)
-
-    const newSQL = schemaRow.sql
-      .replace(table, tmpName)
-      .replace(new RegExp(`(${col}\\s+)\\w+`, 'i'), `$1${this.fieldTypeToSQL(field)}`)
-
-    this.conn.run('BEGIN')
-    try {
-      this.conn.run(newSQL)
-      this.conn.run(`INSERT INTO ${tmpName} SELECT * FROM ${table}`)
-      this.conn.run(`DROP TABLE ${table}`)
-      this.conn.run(`ALTER TABLE ${tmpName} RENAME TO ${table}`)
-      this.conn.run('COMMIT')
-    } catch (err) {
-      this.conn.run('ROLLBACK')
-      throw err
-    }
-  }
-
-  async addUniqueIndex(table: string, col: string): Promise<void> {
-    await this.createIndex(table, `idx_${table}_${col}`, [col], true)
-  }
-
-  async dropUniqueIndex(table: string, col: string): Promise<void> {
-    await this.dropIndex(table, `idx_${table}_${col}`)
   }
 
   async insertIgnore(table: string, cols: string[], values: unknown[]): Promise<void> {
@@ -178,12 +145,8 @@ export class SQLiteAdapter implements DBAdapter {
     this.conn.run(`INSERT OR REPLACE INTO ${table} (${keyCol}, ${valCol}) VALUES (?, ?)`, [key, value])
   }
 
-  private columnDef(col: string, field: FieldDefinition): string {
-    const type    = this.fieldTypeToSQL(field)
-    const notNull = field.required ? ' NOT NULL' : ''
-    const unique  = field.unique   ? ' UNIQUE'   : ''
-    const dflt    = field.default !== undefined ? ` DEFAULT ${JSON.stringify(field.default)}` : ''
-    return `${col} ${type}${notNull}${unique}${dflt}`
+  private columnDef(col: string, field: FieldDefinition, adding = false): string {
+    return columnDefSQL(col, this.fieldTypeToSQL(field), field, adding)
   }
 
   async bootstrapSystemTables(): Promise<void> {
