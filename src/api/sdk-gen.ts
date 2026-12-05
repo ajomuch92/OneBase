@@ -15,6 +15,9 @@ function fieldToTSType(field: FieldDefinition): string {
     relation: "string",
     file: "string",
   };
+  if (field.enum?.length && (field.type === "string" || field.type === "text")) {
+    return field.enum.map((v) => JSON.stringify(v)).join(" | ");
+  }
   const base = typeMap[field.type] ?? "unknown";
   // A `multiple: true` relation stores an array of ids, not one.
   return field.type === "relation" && field.multiple ? `${base}[]` : base;
@@ -30,7 +33,8 @@ export function generateSDK(baseUrl = "http://localhost:3000"): string {
       const fields = Object.entries(def.fields)
         .map(([name, field]) => {
           const tsType = fieldToTSType(field);
-          const optional = !field.required ? "?" : "";
+          // `hidden` fields are only returned to admins.
+          const optional = !field.required || field.hidden ? "?" : "";
           return `  ${name}${optional}: ${tsType}`;
         })
         .join("\n");
@@ -79,7 +83,10 @@ ${interfaces}
 // ─── Query options ────────────────────────────────────────────────────────────
 
 export interface ListOptions {
+  /** \`{ field: value }\` for equality, or \`{ 'field[op]': value }\` with op: ne, gt, gte, lt, lte, like, in (comma-separated). */
   filter?: Record<string, string | number | boolean>
+  /** Case-insensitive search across the collection's string/text fields. */
+  q?:      string
   sort?:   string
   order?:  'asc' | 'desc'
   limit?:  number
@@ -109,6 +116,7 @@ function createCollectionClient<T, CreateInput>(
       if (opts.sort)   qs.set('sort',   opts.sort)
       if (opts.order)  qs.set('order',  opts.order)
       if (opts.expand) qs.set('expand', opts.expand)
+      if (opts.q)      qs.set('q',      opts.q)
       if (opts.filter) {
         for (const [k, v] of Object.entries(opts.filter)) qs.set(k, String(v))
       }
@@ -176,6 +184,30 @@ export class OneBaseSDK {
   }
 
   setToken(token: string) { this.token = token }
+
+  async register(email: string, password: string) {
+    return this.fetch<{ user: unknown }>('/api/auth/register', { method: 'POST', body: JSON.stringify({ email, password }) })
+  }
+
+  /** Trades the current token for a fresh one (the old one stops working). */
+  async refresh() {
+    const res = await this.fetch<{ token: string; user: unknown }>('/api/auth/refresh', { method: 'POST' })
+    this.token = res.token
+    return res
+  }
+
+  async changePassword(currentPassword: string, newPassword: string) {
+    const res = await this.fetch<{ token: string; user: unknown }>('/api/auth/change-password', {
+      method: 'POST', body: JSON.stringify({ currentPassword, newPassword }),
+    })
+    this.token = res.token
+    return res
+  }
+
+  requestVerification() { return this.fetch('/api/auth/request-verification', { method: 'POST' }) }
+  verifyEmail(token: string) { return this.fetch('/api/auth/verify', { method: 'POST', body: JSON.stringify({ token }) }) }
+  requestPasswordReset(email: string) { return this.fetch('/api/auth/request-password-reset', { method: 'POST', body: JSON.stringify({ email }) }) }
+  resetPassword(token: string, password: string) { return this.fetch('/api/auth/reset-password', { method: 'POST', body: JSON.stringify({ token, password }) }) }
 
   // ── HTTP ────────────────────────────────────────────────────────────────
 
