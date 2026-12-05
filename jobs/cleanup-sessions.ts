@@ -8,7 +8,7 @@ import { getDB } from '../src/core/db.ts'
 // sweeps out rows that are already expired.
 defineCronJob({
   name:     'cleanup-expired-sessions',
-  schedule: '0 3 * * *', // every day at 03:00
+  schedule: '0 3 * * *', // every day at 03:00, server time
   run: async () => {
     const db  = getDB()
     const now = new Date().toISOString()

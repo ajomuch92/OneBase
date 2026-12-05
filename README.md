@@ -76,7 +76,13 @@ ONEBASE_AUTH_RATE_LIMIT_WINDOW_MS=60000
 ONEBASE_AUTH_RATE_LIMIT_MAX=10       # requests per window per IP, login/register only
 
 ONEBASE_RATE_LIMIT_DISABLED=false    # set "true" to disable entirely
+ONEBASE_TRUST_PROXY=false            # set "true" when a reverse proxy sets X-Forwarded-For
 ```
+
+Clients are identified by the socket's IP. Behind nginx/Cloudflare/etc.
+every request arrives from the proxy's IP, so set `ONEBASE_TRUST_PROXY=true`
+to key on `X-Forwarded-For` / `X-Real-IP` instead — leave it off otherwise,
+since those headers are client-controlled without a proxy overwriting them.
 
 The limiter is in-process, which is the right default for OneBase's
 single-binary model. If you run multiple OneBase instances behind a load
@@ -109,12 +115,96 @@ export const posts = defineCollection({
 
 That's it. OneBase automatically creates:
 
-- `GET    /api/posts` — list with filtering, sorting, pagination
+- `GET    /api/posts` — list with filtering, search, sorting, pagination
 - `GET    /api/posts/:id` — get one
 - `POST   /api/posts` — create
 - `PATCH  /api/posts/:id` — update
 - `DELETE /api/posts/:id` — delete
-- WebSocket events for all CRUD operations
+- WebSocket events for all CRUD operations (`/realtime`) — each subscriber
+  only receives records its `read` permission allows
+
+Only collections are reachable this way; OneBase's own `_ob_*` tables are not.
+
+### Field options
+
+Every write is validated against the collection's fields: unknown fields,
+wrong types and missing `required` fields are rejected with a `400` and a
+message naming the field. `id`, `created_at` and `updated_at` are managed by
+OneBase and ignored if sent.
+
+| Option | Applies to | Meaning |
+| --- | --- | --- |
+| `type` | all | `string`, `text`, `number`, `boolean`, `date`, `datetime`, `json`, `relation`, `file` |
+| `required` | all | Must be present and non-empty |
+| `default` | all | Column default when the field is omitted on create |
+| `unique` | all | No two records may share the value (`409` on conflict) |
+| `min` / `max` | `number`, `string`, `text` | Value range for numbers, length range for text |
+| `pattern` | `string`, `text` | Regular expression the value must match |
+| `enum` | `string`, `text` | List of allowed values |
+| `hidden` | all | Never returned to non-admins (REST, `expand`, realtime), and they can't filter or sort by it |
+| `collection`, `multiple` | `relation` | Target collection; `multiple: true` stores an array of ids |
+
+```typescript
+fields: {
+  title:  { type: "string", required: true, min: 3, max: 120 },
+  status: { type: "string", enum: ["draft", "published"], default: "draft" },
+  slug:   { type: "string", pattern: "^[a-z0-9-]+$", unique: true },
+  rating: { type: "number", min: 0, max: 5 },
+  notes:  { type: "text", hidden: true }, // admins only
+}
+```
+
+`boolean` fields come back as `true`/`false` and `json` fields as parsed
+JSON. These options are set in code; the admin UI's collection editor
+doesn't expose `min`/`max`/`pattern`/`enum`/`hidden`/`default` yet.
+
+To reject a request from a hook with your own message, throw `ApiError`
+(exported from `src/index.ts`): `throw new ApiError("Title is taken", 409)`.
+Any other error is logged and answered with a generic `500`.
+
+### Querying
+
+```
+GET /api/posts?published=true                  equality
+GET /api/posts?rating[gte]=4&rating[lt]=5      operators: eq ne gt gte lt lte like in
+GET /api/posts?status[in]=draft,published
+GET /api/posts?title[like]=Hello%25            SQL LIKE (% and _ wildcards)
+GET /api/posts?q=bun                           case-insensitive search across string/text fields
+GET /api/posts?sort=title&order=asc&limit=20&offset=40
+GET /api/posts?expand=authorId,tagIds          resolve relations into record.expand
+```
+
+Conditions are ANDed. `limit` defaults to 50 and is capped at 500.
+
+### Permissions
+
+Each action (`list`, `read`, `create`, `update`, `delete`, `upload`) takes
+`'public'`, `'auth'` (any signed-in user — the default), `'admin'`, a list
+of roles, or a function. Function rules only run for signed-in users;
+anonymous callers only pass `'public'`.
+
+```typescript
+import { defineCollection, PRESETS } from "../src/index.ts";
+
+defineCollection({
+  name: "notes",
+  fields: { text: { type: "text" }, authorId: { type: "relation", collection: "users" } },
+  permissions: {
+    // Row-level list: return a filter instead of true/false and each
+    // user only ever lists the rows that match it.
+    list:   ({ user }) => user!.role === "admin" || { authorId: user!.id },
+    read:   ({ user, record }) => record?.authorId === user!.id,
+    create: "auth",
+    update: ({ user, record }) => record?.authorId === user!.id,
+    delete: ({ user, record }) => record?.authorId === user!.id,
+  },
+});
+```
+
+Presets: `PRESETS.PUBLIC`, `PUBLIC_READ`, `PRIVATE`, `ADMIN_ONLY`,
+`OWNER(field)` (everyone signed in reads, only the owner or an admin
+changes) and `OWNER_ONLY(field)` (the example above as one line: fully
+private rows, with the owner field stamped on create).
 
 ## Generate typed SDK
 
@@ -131,7 +221,10 @@ const client = new OneBase("http://localhost:3000");
 await client.login("me@example.com", "password");
 
 // Fully typed — TypeScript knows the shape of posts
-const { items } = await client.posts.list({ filter: { published: true } });
+const { items } = await client.posts.list({
+  filter: { published: true, "rating[gte]": 4 },
+  q: "bun",
+});
 
 // Realtime subscription
 const unsubscribe = client.posts.subscribe((event, record) => {
@@ -142,23 +235,83 @@ const unsubscribe = client.posts.subscribe((event, record) => {
 ## Auth
 
 ```
-POST /api/auth/register   { email, password }
-POST /api/auth/login      { email, password }  → { token, user }
+POST /api/auth/register                { email, password }
+POST /api/auth/login                   { email, password }  → { token, expiresAt, user }
 POST /api/auth/logout
 GET  /api/auth/me
-POST /api/auth/change-password
+POST /api/auth/refresh                 → { token, ... }  trades the current token for a fresh 7-day one
+POST /api/auth/change-password         { currentPassword, newPassword }  → { token, ... }
+POST /api/auth/request-verification    re-sends the verification email
+POST /api/auth/verify                  { token }
+POST /api/auth/request-password-reset  { email }
+POST /api/auth/reset-password          { token, password }
 ```
+
+Send the token as `Authorization: Bearer <token>`. New accounts always get
+the `user` role — roles are assigned by an admin (`/admin`). Changing or
+resetting a password signs that user out everywhere.
+
+Registering sends a verification email, and a password reset sends a reset
+email. OneBase has no mail transport of its own: register one, and build
+the link to your own frontend, which then posts the token back to
+`/api/auth/verify` or `/api/auth/reset-password`:
+
+```typescript
+// schema/mailer.ts
+import { defineAuthMailer } from "../src/index.ts";
+
+defineAuthMailer(async ({ type, email, token }) => {
+  // type: "verify" | "reset" — tokens last 3 days / 1 hour
+  await myMailProvider.send({ to: email, link: `https://myapp.com/${type}?token=${token}` });
+});
+```
+
+Without a mailer the token is printed to the server log, which is enough
+for development.
+
+Tokens are signed with `ONEBASE_JWT_SECRET`. If it's unset, OneBase
+generates a random secret on first start and keeps it in the database.
 
 ## CLI
 
 ```bash
 OneBase start              # Start server
-OneBase generate           # Generate SDK
+OneBase generate           # Generate SDK (-o ./sdk/index.ts)
+OneBase openapi            # Generate OpenAPI spec (-o ./openapi.json)
 OneBase migrate            # Sync schema to DB
 OneBase info               # List collections and plugins
 OneBase start --port 8080  # Custom port
 OneBase start --db /data/app.db  # Custom DB path
 OneBase start --jobs ./jobs       # Custom cron jobs directory (default ./jobs)
+```
+
+## OpenAPI
+
+```bash
+bun run src/cli/index.ts openapi -o openapi.json
+```
+
+Writes an OpenAPI 3 document for your code-defined collections and the
+auth endpoints — field validations included — ready for Swagger UI,
+Postman or a client generator. A running server also serves it, including
+collections created in the admin UI, at `GET /admin/api/openapi.json`
+(admin token required).
+
+## Schema changes
+
+On start (and on `migrate`) OneBase creates missing tables and adds missing
+columns. Removed fields are only dropped when `ONEBASE_ALLOW_DESTRUCTIVE=true`.
+Changing a field's type or `unique` flag on an existing column is not
+migrated — do that by hand, or with an index from the admin UI. A
+`required` field added to a collection that already has rows is created
+nullable (existing rows have no value for it); the API still enforces it
+on every write.
+
+## Tests
+
+```bash
+bun test                       # in-memory SQLite
+ONEBASE_TEST_REAL_DB=true bun test   # the ONEBASE_DB_* engine — needs an empty database
 ```
 
 ## Build single binary
@@ -222,7 +375,7 @@ import { defineCronJob } from "../src/index.ts";
 
 defineCronJob({
   name: "cleanup-expired-sessions",
-  schedule: "0 3 * * *", // every day at 03:00 UTC
+  schedule: "0 3 * * *", // every day at 03:00, server time
   run: async (ctx) => {
     // ctx.store is a small persistent KV, handy for tracking a cursor
     // between runs — same idea as the plugin store below.
@@ -234,8 +387,9 @@ defineCronJob({
 Drop files in `jobs/` (or point `--jobs` at another directory) the same way
 you drop collection definitions in `schema/` — each one registers itself on
 import. Jobs run in-process on Bun's built-in scheduler
-([docs](https://bun.com/docs/runtime/cron)), so schedules are always
-interpreted in **UTC** and there's no per-job timezone override. See
+([docs](https://bun.com/docs/runtime/cron)). Schedules are interpreted in
+the server process's timezone — start it with `TZ=UTC` if you want UTC —
+and there's no per-job timezone override. See
 `jobs/cleanup-sessions.ts` for a real one: sessions are never deleted except
 on explicit logout, so this sweeps out ones that have already expired.
 
@@ -275,13 +429,16 @@ OneBase/
 │   ├── core/
 │   │   ├── db.ts            DB adapter singleton, system tables
 │   │   ├── drivers/         SQLite / MySQL / PostgreSQL / MS SQL adapters
-│   │   ├── collections.ts   Dynamic CRUD engine
-│   │   ├── auth.ts          JWT + sessions
+│   │   ├── collections.ts   Dynamic CRUD engine, validation, filters
+│   │   ├── permissions.ts   Permission rules + presets
+│   │   ├── auth.ts          JWT + sessions, verification / reset
+│   │   ├── errors.ts        ApiError
 │   │   ├── router.ts        Hono + auto-generated routes
 │   │   └── realtime.ts      WebSocket pub/sub
 │   ├── api/
 │   │   ├── rest.ts          Auth endpoints
 │   │   ├── sdk-gen.ts       SDK generator
+│   │   ├── openapi.ts       OpenAPI generator
 │   │   └── admin/           Admin UI
 │   ├── plugins/
 │   │   ├── loader.ts        Plugin registry + hook runner
@@ -290,7 +447,7 @@ OneBase/
 │   │   └── index.ts         CLI entry point
 │   └── index.ts             Public API exports
 ├── schema/                  Your collections go here
-├── migrations/              Auto-generated
+├── jobs/                    Your cron jobs go here
 └── sdk/                     Auto-generated TypeScript SDK
 ```
 
@@ -303,9 +460,13 @@ OneBase/
 
 ## Roadmap
 
-- [x] Schema diffing + ALTER TABLE migrations
+- [x] Schema sync (new tables and columns)
+- [ ] Column type / unique migrations
 - [x] File uploads
 - [x] MySQL / PostgreSQL / MS SQL adapters
 - [ ] OAuth2 providers
-- [ ] Row-level permissions
+- [x] Row-level permissions
+- [x] Field validation, hidden fields
+- [x] Email verification, password reset, token refresh
+- [x] OpenAPI spec
 - [ ] Plugin marketplace
