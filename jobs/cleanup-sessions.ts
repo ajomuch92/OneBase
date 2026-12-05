@@ -1,5 +1,4 @@
-import { defineCronJob } from '../src/index.ts'
-import { getDB } from '../src/core/db.ts'
+import { defineCronJob, getDB } from 'onebase'
 
 // Sessions are only ever removed on explicit logout (see authService.logout
 // in src/core/auth.ts) — an expired JWT is already rejected by

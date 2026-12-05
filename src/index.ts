@@ -4,6 +4,7 @@ export { definePermissions, PRESETS }         from './core/permissions.ts'
 export { defineCronJob }                      from './core/cron.ts'
 export { defineAuthMailer }                   from './core/auth.ts'
 export { ApiError }                           from './core/errors.ts'
+export { getDB }                              from './core/db.ts'
 
 export type { CollectionDefinition, CollectionRecord, HookContext } from './core/collections.ts'
 export type { FieldDefinition, FieldType }    from './core/db.ts'

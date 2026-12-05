@@ -6,6 +6,21 @@ Like Pocketbase, but for the TypeScript ecosystem. Define your schema in TypeScr
 
 ## Quick start
 
+OneBase runs on [Bun](https://bun.sh). To start a new project:
+
+```bash
+bunx onebase create my-app
+cd my-app
+bun install
+bun dev
+```
+
+`create` writes a `package.json` that depends on `onebase`, an example
+`schema/posts.ts`, `.env.example`, `.gitignore` and `tsconfig.json`. Your
+collections import from the package: `import { defineCollection } from "onebase"`.
+
+To work on OneBase itself, clone this repo and run:
+
 ```bash
 bun install
 bun dev
@@ -94,7 +109,7 @@ independent counters.
 
 ```typescript
 // schema/posts.ts
-import { defineCollection } from "../src/index.ts";
+import { defineCollection } from "onebase";
 
 export const posts = defineCollection({
   name: "posts",
@@ -184,7 +199,7 @@ of roles, or a function. Function rules only run for signed-in users;
 anonymous callers only pass `'public'`.
 
 ```typescript
-import { defineCollection, PRESETS } from "../src/index.ts";
+import { defineCollection, PRESETS } from "onebase";
 
 defineCollection({
   name: "notes",
@@ -258,7 +273,7 @@ the link to your own frontend, which then posts the token back to
 
 ```typescript
 // schema/mailer.ts
-import { defineAuthMailer } from "../src/index.ts";
+import { defineAuthMailer } from "onebase";
 
 defineAuthMailer(async ({ type, email, token }) => {
   // type: "verify" | "reset" — tokens last 3 days / 1 hour
@@ -276,6 +291,7 @@ generates a random secret on first start and keeps it in the database.
 
 ```bash
 onebase start              # Start server
+onebase create my-app      # Scaffold a new project in ./my-app
 onebase generate           # Generate SDK (-o ./sdk/index.ts)
 onebase openapi            # Generate OpenAPI spec (-o ./openapi.json)
 onebase migrate            # Sync schema to DB
@@ -286,8 +302,8 @@ onebase start --jobs ./jobs       # Custom cron jobs directory (default ./jobs)
 onebase --help             # List every command and option (also: -h, help)
 ```
 
-`bun install` registers the `onebase` command for you (its `postinstall`
-runs `bun link`, which symlinks `~/.bun/bin/onebase` to this checkout), so
+In a checkout of this repo, `bun install` registers the `onebase` command
+for you (its `prepare` script runs `bun link`, which symlinks `~/.bun/bin/onebase` to this checkout), so
 it always runs your current source. It reads `schema/`, `jobs/`, `.env` and
 the SQLite file from the directory you run it in. To remove it: `bun unlink`.
 Without the link, the same commands work as `bun run src/cli/index.ts <command>`.
@@ -362,12 +378,11 @@ The binary needs a `schema/` directory next to it (or pointed to via
 directory the same way `bun dev` does.
 
 > **Known limitation:** collections and cron jobs defined in `schema/`/
-> `jobs/` don't currently register correctly when run from the *compiled*
-> binary (they work fine under `bun run`/`bun dev`) — those files import
-> `defineCollection`/`defineCronJob` via a relative path to `src/index.ts`,
-> which resolves to a separate module instance than the one baked into the
-> exe, so nothing they register is visible to the running server. Until
-> that's fixed, use `bun run src/cli/index.ts start` for anything that
+> `jobs/` don't currently work when run from the *compiled* binary (they
+> work fine under `bun run`/`bun dev`/`onebase`) — those files
+> `import ... from "onebase"`, which the exe can't resolve to the copy
+> baked into itself, so it stops with "Cannot find package 'onebase'". Until
+> that's fixed, use `onebase start` (or `bun run src/cli/index.ts start`) for anything that
 > relies on `schema/`/`jobs/` files. Also note that only SQLite is
 > currently usable from the compiled binary — `mysql`/`postgres`/`mssql`
 > as `ONEBASE_DB_CLIENT` crash on startup there (a `bun build --compile`
@@ -378,7 +393,7 @@ directory the same way `bun dev` does.
 
 ```typescript
 // jobs/cleanup-sessions.ts
-import { defineCronJob } from "../src/index.ts";
+import { defineCronJob } from "onebase";
 
 defineCronJob({
   name: "cleanup-expired-sessions",
@@ -410,7 +425,7 @@ POST /admin/api/jobs/:name/run   Trigger a job immediately, outside its schedule
 ## Write a plugin
 
 ```typescript
-import { registerPlugin } from "../src/index.ts";
+import { registerPlugin } from "onebase";
 
 registerPlugin({
   name: "audit-log",
@@ -451,7 +466,8 @@ OneBase/
 │   │   ├── loader.ts        Plugin registry + hook runner
 │   │   └── types.ts         Plugin interfaces
 │   ├── cli/
-│   │   └── index.ts         CLI entry point
+│   │   ├── index.ts         CLI entry point
+│   │   └── create.ts        `onebase create` project template
 │   └── index.ts             Public API exports
 ├── schema/                  Your collections go here
 ├── jobs/                    Your cron jobs go here

@@ -3,6 +3,13 @@
   "version": "0.1.0",
   "description": "Backend as a Service — TypeScript first, single binary",
   "module": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts"
+  ],
   "bin": {
     "onebase": "./src/cli/index.ts"
   },
@@ -12,9 +19,13 @@
     "build": "bun run build:admin && bun build src/cli/index.ts --compile --outfile onebase",
     "generate": "bun run src/cli/index.ts generate",
     "migrate": "bun run src/cli/index.ts migrate",
-    "postinstall": "bun link"
+    "prepare": "bun link"
   },
   "dependencies": {
+    "@types/bcryptjs": "^3.0.0",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/mssql": "^12.3.2",
+    "@types/pg": "^8.23.1",
     "bcryptjs": "^3.0.3",
     "hono": "^4.13.23",
     "jsonwebtoken": "^9.0.3",
@@ -23,11 +34,7 @@
     "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/bcryptjs": "^3.0.0",
     "@types/bun": "^1.4.5",
-    "@types/jsonwebtoken": "^9.0.10",
-    "@types/mssql": "^12.3.2",
-    "@types/pg": "^8.23.1",
     "bun-types": "latest"
   }
 }

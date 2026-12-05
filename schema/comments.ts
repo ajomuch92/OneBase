@@ -1,4 +1,4 @@
-import { defineCollection, PRESETS } from '../src/index.ts'
+import { defineCollection, PRESETS } from 'onebase'
 
 export const comments = defineCollection({
   name: 'comments',

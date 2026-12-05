@@ -1,4 +1,4 @@
-import { defineCollection } from '../src/index.ts'
+import { defineCollection } from 'onebase'
 
 export const tags = defineCollection({
   name: 'tags',

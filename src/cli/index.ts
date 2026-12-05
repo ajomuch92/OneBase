@@ -18,6 +18,7 @@ import { authService }          from '../core/auth.ts'
 import { writeSDK }             from '../api/sdk-gen.ts'
 import { generateOpenAPI }      from '../api/openapi.ts'
 import { getAllCollectionDefs } from '../core/collections.ts'
+import { createProject }        from './create.ts'
 
 const { values, positionals } = parseArgs({
   args: Bun.argv.slice(2),
@@ -40,6 +41,7 @@ if (values.help || command === 'help') {
 
 Commands:
   start      Start the server (default)
+  create     Scaffold a new project: onebase create <directory>
   migrate    Sync the schema to the database
   info       List collections, plugins and cron jobs
   generate   Generate the typed SDK
@@ -192,6 +194,12 @@ else if (command === 'generate') {
   process.exit(0)
 }
 
+else if (command === 'create') {
+  try { createProject(positionals[1]) }
+  catch (e: any) { console.error(`✗ ${e.message}`); process.exit(1) }
+  process.exit(0)
+}
+
 else if (command === 'openapi') {
   await loadDir(values.schema, 'Schema')
   const out = values.output ?? './openapi.json'
@@ -201,6 +209,6 @@ else if (command === 'openapi') {
 }
 
 else {
-  console.error(`Unknown command "${command}". Try: start | migrate | info | generate | openapi`)
+  console.error(`Unknown command "${command}". Try: start | create | migrate | info | generate | openapi`)
   process.exit(1)
 }
