@@ -1,6 +1,7 @@
 import { join, extname } from 'path'
 import { mkdirSync, existsSync, unlinkSync } from 'fs'
 import { getDB } from './db.ts'
+import { ApiError } from './errors.ts'
 
 const UPLOAD_DIR    = process.env.ONEBASE_UPLOAD_DIR ?? './uploads'
 const MAX_FILE_SIZE = Number(process.env.ONEBASE_MAX_FILE_SIZE ?? 10 * 1024 * 1024)
@@ -24,12 +25,12 @@ export const uploadService = {
       const value = entry[1] as File | string | null
       if (value instanceof File) files.push(await this.saveFile(value, opts))
     }
-    if (!files.length) throw new Error('No files found in request')
+    if (!files.length) throw new ApiError('No files found in request')
     return files
   },
 
   async saveFile(file: File, opts: { collection?: string; recordId?: string; field?: string; userId?: string } = {}) {
-    if (file.size > MAX_FILE_SIZE) throw new Error(`File exceeds max size`)
+    if (file.size > MAX_FILE_SIZE) throw new ApiError('File exceeds max size', 413)
     const id         = crypto.randomUUID()
     const ext        = extname(file.name) || ''
     const storedName = `${id}${ext}`
@@ -68,7 +69,7 @@ export const uploadService = {
   async deleteFile(id: string) {
     const db  = getDB()
     const row = await db.get<any>('SELECT * FROM _ob_files WHERE id = ?', [id])
-    if (!row) throw new Error('File not found')
+    if (!row) throw new ApiError('File not found', 404)
     const fullPath = join(UPLOAD_DIR, row.path)
     if (existsSync(fullPath)) unlinkSync(fullPath)
     await db.run('DELETE FROM _ob_files WHERE id = ?', [id])

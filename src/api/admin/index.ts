@@ -1,19 +1,21 @@
 import { Hono } from 'hono'
 import { extractAuth, requireAdmin } from '../../core/auth.ts'
 import {
-  parsePage,
+  parsePage, getCollection,
   createCollection, updateCollection, deleteCollection, listStoredCollections,
 } from '../../core/collections.ts'
 import { realtimeService } from '../../core/realtime.ts'
 import { getDB } from '../../core/db.ts'
 import type { CollectionSchemaJSON, DBAdapter } from '../../core/db.ts'
 import { getCronStatus, triggerCronJob } from '../../core/cron.ts'
+import { authService } from '../../core/auth.ts'
+import { generateOpenAPI } from '../openapi.ts'
 import { join } from 'path'
 
 async function countTable(db: DBAdapter, name: string): Promise<number> {
   try {
     const row = await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM ${db.quoteIdent(name)}`)
-    return row?.c ?? 0
+    return Number(row?.c ?? 0)
   } catch {
     return 0
   }
@@ -166,14 +168,16 @@ adminRouter.get('/api/collections/:name/records', async (c) => {
   requireAdmin(auth)
   const name   = c.req.param('name')
   const { limit, offset } = parsePage(c.req.query('limit'), c.req.query('offset'), 20)
-  try {
-    const db       = getDB()
-    const items    = await db.query(`SELECT * FROM ${db.quoteIdent(name)} ORDER BY created_at DESC LIMIT ? OFFSET ?`, [limit, offset])
-    const totalRow = await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM ${db.quoteIdent(name)}`)
-    return c.json({ items, total: totalRow?.c ?? 0, limit, offset })
-  } catch (e: any) {
-    return c.json({ error: e.message }, 400)
-  }
+  const svc = getCollection(name)
+  return c.json({ items: await svc.list({ limit, offset }), total: await svc.count(), limit, offset })
+})
+
+// OpenAPI 3 document for every collection (code-defined and UI-created).
+adminRouter.get('/api/openapi.json', async (c) => {
+  const auth = await extractAuth(c.req.raw)
+  requireAdmin(auth)
+  const collections = (await listStoredCollections()).map(s => ({ name: s.name, fields: s.schema.fields }))
+  return c.json(generateOpenAPI(collections, new URL(c.req.url).origin))
 })
 
 // ─── Indexes ──────────────────────────────────────────────────────────────────
@@ -271,7 +275,6 @@ adminRouter.post('/api/users', async (c) => {
   const auth = await extractAuth(c.req.raw)
   requireAdmin(auth)
   const { email, password, role } = await c.req.json<{ email: string; password: string; role?: string }>()
-  const { authService } = await import('../../core/auth.ts')
   const user = await authService.register(email, password, role ?? 'user')
   return c.json({ user }, 201)
 })
@@ -281,6 +284,10 @@ adminRouter.patch('/api/users/:id', async (c) => {
   const auth = await extractAuth(c.req.raw)
   requireAdmin(auth)
   const { role, password, verified } = await c.req.json<{ role?: string; password?: string; verified?: boolean }>()
+  // Same reasoning as "can't delete yourself": an admin demoting themselves can leave nobody able to undo it.
+  if (role !== undefined && role !== auth.user.role && auth.user.id === c.req.param('id')) {
+    return c.json({ error: 'Cannot change your own role' }, 400)
+  }
   const db = getDB()
   const user = await db.get<any>('SELECT * FROM _ob_users WHERE id = ?', [c.req.param('id')])
   if (!user) return c.json({ error: 'User not found' }, 404)
@@ -290,11 +297,8 @@ adminRouter.patch('/api/users/:id', async (c) => {
 
   if (role !== undefined) { updates.push('role = ?'); params.push(role) }
   if (verified !== undefined) { updates.push('verified = ?'); params.push(verified ? 1 : 0) }
-  if (password) {
-    const { hash } = await import('bcryptjs')
-    const passwordHash = await hash(password, 12)
-    updates.push('password_hash = ?'); params.push(passwordHash)
-  }
+  // Also revokes that user's sessions — a password change must end any stolen login.
+  if (password) await authService.setPassword(c.req.param('id'), password)
 
   if (updates.length > 0) {
     updates.push(`updated_at = ${db.nowSQL()}`)

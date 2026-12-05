@@ -1,5 +1,6 @@
 import type { AuthContext, AuthUser } from './auth.ts'
 import { permissionEngine } from './permissions.ts'
+import { publicRecords } from './collections.ts'
 
 type EventType = 'create' | 'update' | 'delete'
 
@@ -57,12 +58,12 @@ class RealtimeService {
   // `checkRecord` is the full record for permission rules when the payload
   // itself is trimmed (delete events only send `{ id }`).
   async broadcast(collection: string, event: EventType, record: unknown, checkRecord: unknown = record) {
-    const msg = JSON.stringify({ collection, event, record })
     for (const sub of this.subs.values()) {
       if (sub.collections.size === 0 || sub.collections.has(collection)) {
         try {
           await permissionEngine.assert(collection, 'read', sub.user, checkRecord as any)
-          sub.socket.send(msg)
+          const [visible] = await publicRecords(collection, [record as any], sub.user)  // minus `hidden` fields
+          sub.socket.send(JSON.stringify({ collection, event, record: visible }))
         } catch {}
       }
     }

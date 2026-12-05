@@ -9,13 +9,15 @@ import { initDB }               from '../core/db.ts'
 import { loadDBConfig }         from '../core/config.ts'
 import { syncCollections, listStoredCollections } from '../core/collections.ts'
 import { pluginRunner }         from '../plugins/loader.ts'
-import { createApp }            from '../core/router.ts'
+import { createApp, handleRealtime } from '../core/router.ts'
 import { realtimeService }      from '../core/realtime.ts'
 import { initUploads }          from '../core/uploads.ts'
 import { startCronJobs, stopCronJobs, getAllCronJobDefs } from '../core/cron.ts'
 import { prebuildAdminBundle }  from '../api/admin/index.ts'
 import { authService }          from '../core/auth.ts'
 import { writeSDK }             from '../api/sdk-gen.ts'
+import { generateOpenAPI }      from '../api/openapi.ts'
+import { getAllCollectionDefs } from '../core/collections.ts'
 
 const { values, positionals } = parseArgs({
   args: Bun.argv.slice(2),
@@ -25,7 +27,7 @@ const { values, positionals } = parseArgs({
     db:     { type: 'string', default: './onebase.db' },
     schema: { type: 'string', default: './schema' },
     jobs:   { type: 'string', default: './jobs' },
-    output: { type: 'string', short: 'o', default: './sdk/index.ts' },
+    output: { type: 'string', short: 'o' },  // default depends on the command
     help:   { type: 'boolean', default: false },
   },
   allowPositionals: true,
@@ -116,11 +118,12 @@ if (command === 'start') {
   const port = Number(values.port)
   const app  = createApp()
 
-  const server = Bun.serve({
+  const server: Bun.Server<unknown> = Bun.serve({
     port,
     hostname: values.host,
-    fetch(req) {
-      // Inject the server instance so the /realtime route can call server.upgrade()
+    fetch(req): Response | Promise<Response | undefined> {
+      if (new URL(req.url).pathname === '/realtime') return handleRealtime(req, server)
+      // The server instance reaches Hono as c.env.server (the rate limiter reads client IPs from it)
       return app.fetch(req, { server })
     },
     websocket: {
@@ -164,11 +167,19 @@ else if (command === 'info') {
 
 else if (command === 'generate') {
   await loadDir(values.schema, 'Schema')
-  await writeSDK(values.output)
+  await writeSDK(values.output ?? './sdk/index.ts')
+  process.exit(0)
+}
+
+else if (command === 'openapi') {
+  await loadDir(values.schema, 'Schema')
+  const out = values.output ?? './openapi.json'
+  await Bun.write(out, JSON.stringify(generateOpenAPI(getAllCollectionDefs()), null, 2))
+  console.log(`✓ OpenAPI spec generated → ${out}`)
   process.exit(0)
 }
 
 else {
-  console.error(`Unknown command "${command}". Try: start | migrate | info | generate`)
+  console.error(`Unknown command "${command}". Try: start | migrate | info | generate | openapi`)
   process.exit(1)
 }

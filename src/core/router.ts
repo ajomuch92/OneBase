@@ -3,7 +3,10 @@ import { cors } from 'hono/cors'
 import { logger } from 'hono/logger'
 import { secureHeaders } from 'hono/secure-headers'
 import { extractAuth, authService } from './auth.ts'
-import { getCollection, expandRecords, parsePage } from './collections.ts'
+import { getCollection, expandRecords, parsePage, publicRecords } from './collections.ts'
+import type { CollectionRecord } from './collections.ts'
+import type { AuthUser } from './auth.ts'
+import { ApiError } from './errors.ts'
 import { getDB } from './db.ts'
 import { realtimeService } from './realtime.ts'
 import { permissionEngine } from './permissions.ts'
@@ -40,36 +43,42 @@ export function createApp() {
     return uploadService.serveFile(path)
   })
 
-  // WebSocket upgrade — needs access to the Bun server instance
-  // which is injected via middleware after server starts
-  app.get('/realtime', async (c) => {
-    let auth = await extractAuth(c.req.raw)
-    // Browsers can't set headers on a WebSocket, so the SDK sends `?token=`.
-    const qToken = c.req.query('token')
-    if (!auth && qToken) {
-      try { auth = { user: await authService.verifyToken(qToken), token: qToken } } catch {}
-    }
-    const upgraded = realtimeService.upgrade(c.req.raw, c.env.server, auth)
-    if (!upgraded) return c.text('WebSocket upgrade failed', 400)
-    // Bun has taken over the socket — it expects no Response after an upgrade.
-    return undefined as unknown as Response
-  })
-
   const api = new Hono()
   registerCollectionRoutes(api)
   app.route('/api', api)
 
   app.notFound((c) => c.json({ error: 'Not found' }, 404))
   app.onError((err, c) => {
-    const status =
-      err.message === 'Unauthorized'              ? 401
-      : err.message === 'Forbidden'               ? 403
-      : err.message.includes('not found')         ? 404
-      : 400
-    return c.json({ error: err.message }, status)
+    if (err instanceof ApiError)    return c.json({ error: err.message }, err.status as any)
+    if (err instanceof SyntaxError) return c.json({ error: 'Invalid JSON body' }, 400)
+    // Every driver words a UNIQUE violation differently; none of the wording is worth leaking.
+    if (/unique|duplicate/i.test(err.message)) return c.json({ error: 'A record with that value already exists' }, 409)
+    console.error('[onebase] Unhandled error:', err)
+    return c.json({ error: 'Internal server error' }, 500)
   })
 
   return app
+}
+
+/**
+ * WebSocket upgrade for `/realtime`. Called straight from Bun.serve's fetch
+ * rather than as a Hono route: after a successful upgrade Bun wants *no*
+ * Response (undefined), which a Hono handler isn't allowed to return.
+ */
+export async function handleRealtime(req: Request, server: any): Promise<Response | undefined> {
+  let auth = await extractAuth(req)
+  // Browsers can't set headers on a WebSocket, so the SDK sends `?token=`.
+  const qToken = new URL(req.url).searchParams.get('token')
+  if (!auth && qToken) {
+    try { auth = { user: await authService.verifyToken(qToken), token: qToken } } catch {}
+  }
+  if (realtimeService.upgrade(req, server, auth)) return undefined
+  return new Response('WebSocket upgrade failed', { status: 400 })
+}
+
+// The record as this caller may see it (minus `hidden` fields for non-admins).
+async function visible(collection: string, record: CollectionRecord, user: AuthUser | null | undefined) {
+  return (await publicRecords(collection, [record], user ?? null))[0]
 }
 
 function registerCollectionRoutes(api: Hono) {
@@ -109,21 +118,23 @@ function registerCollectionRoutes(api: Hono) {
 
   api.get('/:collection', async (c) => {
     const name = c.req.param('collection')
-    const auth = await extractAuth(c.req.raw)
-    await permissionEngine.assert(name, 'list', auth?.user ?? null)
+    const user = (await extractAuth(c.req.raw))?.user ?? null
+    // A `list` rule may return a filter (row-level access) instead of a plain yes.
+    const forced = await permissionEngine.assert(name, 'list', user)
     const qs     = c.req.query()
     const { limit, offset } = parsePage(qs.limit, qs.offset)
     const sort   = qs.sort ?? 'created_at'
     const order  = (qs.order === 'asc' ? 'asc' : 'desc') as 'asc' | 'desc'
     const filter: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(qs)) {
-      if (!['limit', 'offset', 'sort', 'order', 'expand'].includes(k)) filter[k] = v
+      if (!['limit', 'offset', 'sort', 'order', 'expand', 'q'].includes(k)) filter[k] = v
     }
     const svc     = getCollection(name)
-    let records   = await svc.list({ filter, sort, order, limit, offset })
-    const total   = await svc.count(filter)
-    if (qs.expand) records = await expandRecords(name, records, qs.expand, auth?.user ?? null)
-    return c.json({ items: records, total, limit, offset })
+    const query   = { filter, forced, search: qs.q, publicOnly: user?.role !== 'admin' }
+    let records   = await svc.list({ ...query, sort, order, limit, offset })
+    const total   = await svc.count(query)
+    if (qs.expand) records = await expandRecords(name, records, qs.expand, user)
+    return c.json({ items: await publicRecords(name, records, user), total, limit, offset })
   })
 
   api.get('/:collection/:id', async (c) => {
@@ -134,7 +145,7 @@ function registerCollectionRoutes(api: Hono) {
     await permissionEngine.assert(collection, 'read', auth?.user ?? null, record)
     const expand = c.req.query('expand')
     if (expand) [record] = await expandRecords(collection, [record], expand, auth?.user ?? null)
-    return c.json(record)
+    return c.json(await visible(collection, record!, auth?.user))
   })
 
   api.post('/:collection', async (c) => {
@@ -145,7 +156,7 @@ function registerCollectionRoutes(api: Hono) {
     const ctx: HookContext = { userId: auth?.user.id, role: auth?.user.role, collection: name }
     const record = await getCollection(name).create(body, ctx)
     realtimeService.broadcast(name, 'create', record)
-    return c.json(record, 201)
+    return c.json(await visible(name, record, auth?.user), 201)
   })
 
   api.patch('/:collection/:id', async (c) => {
@@ -158,7 +169,7 @@ function registerCollectionRoutes(api: Hono) {
     const ctx: HookContext = { userId: auth?.user.id, role: auth?.user.role, collection }
     const record = await getCollection(collection).update(id, body, ctx)
     realtimeService.broadcast(collection, 'update', record)
-    return c.json(record)
+    return c.json(await visible(collection, record, auth?.user))
   })
 
   api.delete('/:collection/:id', async (c) => {
@@ -180,7 +191,7 @@ function registerCollectionRoutes(api: Hono) {
     if (!existing) return c.json({ error: 'Not found' }, 404)
     await permissionEngine.assert(collection, 'upload', auth?.user ?? null, existing)
     const field = c.req.query('field')
-    if (field) await getCollection(collection).assertColumns([field])  // before anything hits disk
+    if (field) await getCollection(collection).assertField(field)  // before anything hits disk
     const files = await uploadService.handleUpload(c.req.raw, { collection, recordId: id, field, userId: auth?.user.id })
     if (field && files[0]) {
       const ctx: HookContext = { userId: auth?.user.id, role: auth?.user.role, collection }

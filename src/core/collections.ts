@@ -4,14 +4,22 @@ import type { CollectionPermissions } from './permissions.ts'
 import { permissionEngine } from './permissions.ts'
 import type { AuthUser } from './auth.ts'
 import { pluginRunner } from '../plugins/loader.ts'
+import { ApiError } from './errors.ts'
 
 export interface CollectionRecord {
   id: string; [key: string]: unknown; created_at: string; updated_at: string
 }
 
 export interface QueryOptions {
+  /** `field` or `field[op]` → value; see FILTER_OPS. */
   filter?: Record<string, unknown>; sort?: string
   order?: 'asc' | 'desc'; limit?: number; offset?: number
+  /** Case-insensitive substring match across the collection's string/text fields. */
+  search?: string
+  /** Equality conditions the caller can't override (row-level `list` rules). */
+  forced?: Record<string, unknown>
+  /** Treat `hidden` fields as nonexistent for filter/sort (non-admin callers). */
+  publicOnly?: boolean
 }
 
 export interface HookContext {
@@ -39,7 +47,7 @@ const IDENT_RE    = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 function assertFieldNames(schema: CollectionSchemaJSON) {
   for (const f of Object.keys(schema?.fields ?? {})) {
-    if (!IDENT_RE.test(f)) throw new Error(`Invalid field name "${f}"`)
+    if (!IDENT_RE.test(f) || SYSTEM_COLS.includes(f)) throw new ApiError(`Invalid field name "${f}"`)
   }
 }
 
@@ -73,7 +81,7 @@ export async function syncCollections() {
       await db.insertIgnore('_ob_collections', ['id', 'name', 'schema'], [crypto.randomUUID(), def.name, JSON.stringify(schema)])
     } else {
       await applyDiff(def.name, schema)
-      await db.run(`UPDATE _ob_collections SET schema = ?, updated_at = ${db.nowSQL()} WHERE name = ?`,
+      await db.run(`UPDATE _ob_collections SET ${db.quoteIdent('schema')} = ?, updated_at = ${db.nowSQL()} WHERE name = ?`,
         [JSON.stringify(schema), def.name])
     }
   }
@@ -83,25 +91,25 @@ export async function syncCollections() {
 
 export async function createCollection(name: string, schema: CollectionSchemaJSON) {
   const db = getDB()
-  if (await db.tableExists(name)) throw new Error(`Collection "${name}" already exists`)
-  if (!/^[a-z][a-z0-9_]*$/.test(name)) throw new Error('Name must be lowercase letters, numbers, underscores')
+  if (!/^[a-z][a-z0-9_]*$/.test(name)) throw new ApiError('Name must be lowercase letters, numbers, underscores')
+  if (await db.tableExists(name)) throw new ApiError(`Collection "${name}" already exists`, 409)
   assertFieldNames(schema)
   await db.createTable(name, schema.fields)
-  await db.run('INSERT INTO _ob_collections (id, name, schema) VALUES (?, ?, ?)',
-    [crypto.randomUUID(), name, JSON.stringify(schema)])
+  await db.insertIgnore('_ob_collections', ['id', 'name', 'schema'], [crypto.randomUUID(), name, JSON.stringify(schema)])
 }
 
 export async function updateCollection(name: string, newSchema: CollectionSchemaJSON) {
   const db = getDB()
+  if (!(await findFields(name))) throw new ApiError(`Collection "${name}" not found`, 404)
   assertFieldNames(newSchema)
   await applyDiff(name, newSchema)
-  await db.run(`UPDATE _ob_collections SET schema = ?, updated_at = ${db.nowSQL()} WHERE name = ?`,
+  await db.run(`UPDATE _ob_collections SET ${db.quoteIdent('schema')} = ?, updated_at = ${db.nowSQL()} WHERE name = ?`,
     [JSON.stringify(newSchema), name])
 }
 
 export async function deleteCollection(name: string) {
   const db = getDB()
-  if (name.startsWith('_ob_')) throw new Error('Cannot delete system collections')
+  if (name.startsWith('_ob_')) throw new ApiError('Cannot delete system collections')
   await db.dropTable(name)
   await db.run('DELETE FROM _ob_collections WHERE name = ?', [name])
 }
@@ -135,51 +143,147 @@ async function applyDiff(tableName: string, desired: CollectionSchemaJSON) {
   }
 }
 
-// ─── Multi-relations ────────────────────────────────────────────────────────
-// A `relation` field with `multiple: true` stores a JSON-encoded array of
-// ids in a single (long-text) column — same approach PocketBase uses, no
-// separate join table. `posts.tags` (→ the `tags` collection) is the
-// worked example in schema/posts.ts.
+// ─── Field (de)serialization & validation ────────────────────────────────────
+// Stored forms: `boolean` → 1/0 (every dialect uses an int-like column),
+// `json` → JSON text, `relation` with `multiple: true` → JSON array of ids
+// in one long-text column (same approach PocketBase uses, no join table).
 
 // Registry entries only cover code-defined collections — admin-UI-created
 // ones only ever exist in `_ob_collections`, so fall back to that stored
-// schema to find a collection's field definitions either way.
-async function getFieldsForCollection(name: string): Promise<Record<string, FieldDefinition>> {
+// schema to find a collection's field definitions either way. Returns null
+// for a name that isn't a collection at all (e.g. a `_ob_*` system table).
+async function findFields(name: string): Promise<Record<string, FieldDefinition> | null> {
   const def = registry.get(name)
   if (def) return def.fields
-  const row = await getDB().get<{ schema: string }>('SELECT schema FROM _ob_collections WHERE name = ?', [name])
-  return row ? (JSON.parse(row.schema) as CollectionSchemaJSON).fields : {}
+  // `schema` is a reserved word in MySQL 8 — always quote it.
+  const row = await getDB().get<{ schema: string }>(`SELECT ${getDB().quoteIdent('schema')} FROM _ob_collections WHERE name = ?`, [name])
+  return row ? (JSON.parse(row.schema) as CollectionSchemaJSON).fields : null
+}
+
+async function getFieldsForCollection(name: string) {
+  return (await findFields(name)) ?? {}
 }
 
 function isMultiRelation(field: FieldDefinition | undefined): boolean {
   return !!field && field.type === 'relation' && !!field.multiple
 }
 
-// Arrays going *into* the DB get JSON-encoded — only touches fields that
-// are actually present in `row` (partial updates shouldn't touch the rest).
-function serializeRow(fields: Record<string, FieldDefinition>, row: Record<string, unknown>): Record<string, unknown> {
+function toBool(v: unknown): 0 | 1 | undefined {
+  if (v === true  || v === 1 || v === 'true'  || v === '1') return 1
+  if (v === false || v === 0 || v === 'false' || v === '0') return 0
+}
+
+// One value, already known to be non-empty → its DB form, or throws.
+function checkValue(name: string, f: FieldDefinition, v: unknown): unknown {
+  const fail = (msg: string) => new ApiError(`Field "${name}" ${msg}`)
+  switch (f.type) {
+    case 'number':
+      if (typeof v !== 'number' || !Number.isFinite(v)) throw fail('must be a number')
+      if (f.min !== undefined && v < f.min) throw fail(`must be at least ${f.min}`)
+      if (f.max !== undefined && v > f.max) throw fail(`must be at most ${f.max}`)
+      return v
+    case 'boolean': {
+      const b = toBool(v)
+      if (b === undefined) throw fail('must be a boolean')
+      return b
+    }
+    case 'json':
+      // A string is taken as already-encoded JSON (what the admin UI's textarea sends).
+      if (typeof v !== 'string') return JSON.stringify(v)
+      try { JSON.parse(v) } catch { throw fail('must be valid JSON') }
+      return v
+    case 'relation':
+      if (f.multiple) {
+        if (!Array.isArray(v) || v.some(x => typeof x !== 'string')) throw fail('must be an array of ids')
+        return JSON.stringify(v)
+      }
+      if (typeof v !== 'string') throw fail('must be an id')
+      return v
+    default:
+      if (typeof v !== 'string') throw fail('must be a string')
+      if (f.type === 'date' || f.type === 'datetime') {
+        if (Number.isNaN(Date.parse(v))) throw fail('must be a valid date')
+      } else if (f.type === 'string' || f.type === 'text') {
+        if (f.min !== undefined && v.length < f.min) throw fail(`must be at least ${f.min} characters`)
+        if (f.max !== undefined && v.length > f.max) throw fail(`must be at most ${f.max} characters`)
+        if (f.pattern && !new RegExp(f.pattern).test(v)) throw fail('has an invalid format')
+        if (f.enum && !f.enum.includes(v)) throw fail(`must be one of: ${f.enum.join(', ')}`)
+      }
+      return v
+  }
+}
+
+/**
+ * Validates a request body against the collection's fields and returns the
+ * row to write. `partial` (updates) skips the required-field check for keys
+ * that aren't in the body. id/created_at/updated_at are never client-settable.
+ */
+export function validateData(
+  fields: Record<string, FieldDefinition>, data: Record<string, unknown>, partial: boolean,
+): Record<string, unknown> {
+  for (const k of Object.keys(data)) {
+    if (!SYSTEM_COLS.includes(k) && !Object.hasOwn(fields, k)) throw new ApiError(`Unknown field "${k}"`)
+  }
   const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(row)) {
-    out[k] = (isMultiRelation(fields[k]) && Array.isArray(v)) ? JSON.stringify(v) : v
+  for (const [k, f] of Object.entries(fields)) {
+    let v = data[k]
+    if (v === undefined) {
+      // On create a missing optional field is left to the column's DEFAULT.
+      if (!partial && f.required && f.default === undefined) throw new ApiError(`Field "${k}" is required`)
+      continue
+    }
+    // Forms send '' for "nothing" — only a string field can really hold ''.
+    if (v === '' && f.type !== 'string' && f.type !== 'text') v = null
+    if (v === null || v === '') {
+      if (f.required) throw new ApiError(`Field "${k}" is required`)
+      out[k] = v
+    } else {
+      out[k] = checkValue(k, f, v)
+    }
   }
   return out
 }
 
-// ...and decoded back to arrays coming *out*.
+// DB row → API record: undoes the stored forms described above.
 function deserializeRecord(fields: Record<string, FieldDefinition>, record: CollectionRecord): CollectionRecord {
   for (const [k, field] of Object.entries(fields)) {
-    if (isMultiRelation(field) && typeof record[k] === 'string') {
-      try { record[k] = JSON.parse(record[k] as string) } catch { record[k] = [] }
+    const v = record[k]
+    if (v === null || v === undefined) continue
+    if (field.type === 'boolean') record[k] = !!v
+    else if ((field.type === 'json' || isMultiRelation(field)) && typeof v === 'string') {
+      try { record[k] = JSON.parse(v) } catch { if (isMultiRelation(field)) record[k] = [] }
     }
   }
   return record
 }
 
+/** Drops `hidden` fields from records unless the caller is an admin. Returns copies. */
+function stripHidden(fields: Record<string, FieldDefinition>, records: CollectionRecord[], user: AuthUser | null) {
+  const hidden = Object.keys(fields).filter(k => fields[k]!.hidden)
+  if (!hidden.length || user?.role === 'admin') return records
+  return records.map(r => {
+    const copy = { ...r }
+    for (const k of hidden) delete copy[k]
+    return copy
+  })
+}
+
+/** What `user` may see of these records — use for anything leaving the server (REST, realtime). */
+export async function publicRecords(collection: string, records: CollectionRecord[], user: AuthUser | null) {
+  return stripHidden(await getFieldsForCollection(collection), records, user)
+}
+
 // ─── CRUD engine ─────────────────────────────────────────────────────────────
+
+// `?price[gte]=10&status[in]=a,b&title[like]=Hello%` — a bare `?field=value` is `eq`.
+const FILTER_OPS: Record<string, string> = {
+  eq: '=', ne: '<>', gt: '>', gte: '>=', lt: '<', lte: '<=', like: 'LIKE', in: 'IN',
+}
 
 export class CollectionService {
   constructor(private name: string) {}
   private get db() { return getDB() }
+  private q(ident: string) { return this.db.quoteIdent(ident) }
 
   // Registry entry is optional — on-the-fly collections (created via admin UI)
   // only exist in the DB, not in the in-memory registry. Hooks only run for
@@ -190,77 +294,99 @@ export class CollectionService {
 
   // Only names registered as collections are reachable — a bare "does the
   // table exist" check would also expose `_ob_users`, `_ob_sessions`, etc.
-  private async assertExists() {
-    const known = registry.has(this.name) ||
-      !!(await this.db.get('SELECT name FROM _ob_collections WHERE name = ?', [this.name]))
-    if (!known || !(await this.db.tableExists(this.name))) {
-      throw new Error(`Collection "${this.name}" not found`)
-    }
+  private async fields(): Promise<Record<string, FieldDefinition>> {
+    const fields = await findFields(this.name)
+    if (!fields) throw new ApiError(`Collection "${this.name}" not found`, 404)
+    return fields
   }
 
   // Column names are interpolated into SQL, so every one that comes from a
-  // request (filter keys, sort, body keys, upload field) must be a real field.
-  async assertColumns(cols: string[], allowSystem = false) {
-    const fields = await getFieldsForCollection(this.name)
-    for (const c of cols) {
-      const ok = IDENT_RE.test(c) && (Object.hasOwn(fields, c) || (allowSystem && SYSTEM_COLS.includes(c)))
-      if (!ok) throw new Error(`Unknown field "${c}"`)
-    }
+  // request (filter keys, sort, upload field) must be a real field.
+  // `publicOnly` additionally treats `hidden` fields as nonexistent, so a
+  // non-admin can't probe their values through filters or sort order.
+  private assertColumn(fields: Record<string, FieldDefinition>, col: string, allowSystem: boolean, publicOnly = false) {
+    const ok = Object.hasOwn(fields, col) ? !(publicOnly && fields[col]!.hidden) : (allowSystem && SYSTEM_COLS.includes(col))
+    if (!ok || !IDENT_RE.test(col)) throw new ApiError(`Unknown field "${col}"`)
   }
 
-  // Clients can't set id/created_at/updated_at; anything else must be a field.
-  private async cleanPayload(payload: Record<string, unknown>) {
-    for (const k of SYSTEM_COLS) delete payload[k]
-    await this.assertColumns(Object.keys(payload))
-    return payload
+  async assertField(col: string) {
+    this.assertColumn(await this.fields(), col, false)
+  }
+
+  private where(fields: Record<string, FieldDefinition>, opts: QueryOptions) {
+    const conds: string[] = [], params: unknown[] = []
+    // Query-string values are all strings — match them to the column's stored form.
+    const coerce = (key: string, col: string, v: unknown) => {
+      const type = fields[col]?.type
+      const out  = type === 'number' ? Number(v) : type === 'boolean' ? toBool(v) : v
+      if (out === undefined || Number.isNaN(out)) throw new ApiError(`Invalid value for filter "${key}"`)
+      return out
+    }
+    for (const [key, raw] of Object.entries(opts.filter ?? {})) {
+      const m  = /^(\w+)(?:\[(\w+)\])?$/.exec(key)
+      const op = FILTER_OPS[m?.[2] ?? 'eq']
+      if (!m || !op) throw new ApiError(`Invalid filter "${key}"`)
+      const col = m[1]!
+      this.assertColumn(fields, col, true, opts.publicOnly)
+      if (op === 'IN') {
+        const vals = String(raw).split(',')
+        conds.push(`${this.q(col)} IN (${vals.map(() => '?').join(', ')})`)
+        params.push(...vals.map(v => coerce(key, col, v)))
+      } else {
+        conds.push(`${this.q(col)} ${op} ?`)
+        params.push(coerce(key, col, raw))
+      }
+    }
+    // Server-imposed conditions (a `list` permission rule's filter) — never coerced or overridable.
+    for (const [col, v] of Object.entries(opts.forced ?? {})) {
+      this.assertColumn(fields, col, true)
+      conds.push(`${this.q(col)} = ?`)
+      params.push(v)
+    }
+    if (opts.search) {
+      const cols = Object.keys(fields).filter(k => ['string', 'text'].includes(fields[k]!.type) && !fields[k]!.hidden)
+      conds.push(cols.length ? `(${cols.map(c => `LOWER(${this.q(c)}) LIKE ?`).join(' OR ')})` : '1 = 0')
+      params.push(...cols.map(() => `%${opts.search!.toLowerCase()}%`))
+    }
+    return { sql: conds.length ? ` WHERE ${conds.join(' AND ')}` : '', params }
   }
 
   async list(opts: QueryOptions = {}): Promise<CollectionRecord[]> {
-    await this.assertExists()
-    const { filter = {}, sort = 'created_at', order = 'desc', limit = 50, offset = 0 } = opts
-    await this.assertColumns([...Object.keys(filter), sort], true)
-    const params: unknown[] = []
-    let q = `SELECT * FROM ${this.name}`
-    const where = Object.entries(filter).map(([k, v]) => { params.push(v); return `${k} = ?` })
-    if (where.length) q += ` WHERE ${where.join(' AND ')}`
-    q += ` ORDER BY ${sort} ${order.toUpperCase()} LIMIT ? OFFSET ?`
-    params.push(limit, offset)
-    const rows   = await this.db.query<CollectionRecord>(q, params)
-    const fields = await getFieldsForCollection(this.name)
+    const fields = await this.fields()
+    const { sort = 'created_at', order = 'desc', limit = 50, offset = 0 } = opts
+    this.assertColumn(fields, sort, true, opts.publicOnly)
+    const { sql, params } = this.where(fields, opts)
+    const rows = await this.db.query<CollectionRecord>(
+      `SELECT * FROM ${this.q(this.name)}${sql} ORDER BY ${this.q(sort)} ${order === 'asc' ? 'ASC' : 'DESC'} LIMIT ? OFFSET ?`,
+      [...params, limit, offset],
+    )
     return rows.map(r => deserializeRecord(fields, r))
   }
 
-  async count(filter: Record<string, unknown> = {}): Promise<number> {
-    await this.assertExists()
-    await this.assertColumns(Object.keys(filter), true)
-    const params: unknown[] = []
-    let q = `SELECT COUNT(*) as c FROM ${this.name}`
-    const where = Object.entries(filter).map(([k, v]) => { params.push(v); return `${k} = ?` })
-    if (where.length) q += ` WHERE ${where.join(' AND ')}`
-    const row = await this.db.get<{ c: number }>(q, params)
-    return row?.c ?? 0
+  async count(opts: QueryOptions = {}): Promise<number> {
+    const { sql, params } = this.where(await this.fields(), opts)
+    const row = await this.db.get<{ c: number }>(`SELECT COUNT(*) as c FROM ${this.q(this.name)}${sql}`, params)
+    return Number(row?.c ?? 0)
   }
 
   async getById(id: string): Promise<CollectionRecord | null> {
-    await this.assertExists()
-    const record = await this.db.get<CollectionRecord>(`SELECT * FROM ${this.name} WHERE id = ?`, [id])
-    if (!record) return null
-    return deserializeRecord(await getFieldsForCollection(this.name), record)
+    const fields = await this.fields()
+    const record = await this.db.get<CollectionRecord>(`SELECT * FROM ${this.q(this.name)} WHERE id = ?`, [id])
+    return record ? deserializeRecord(fields, record) : null
   }
 
   async create(data: Record<string, unknown>, ctx: HookContext): Promise<CollectionRecord> {
-    await this.assertExists()
-    let payload = this.def?.hooks?.beforeCreate ? await this.def.hooks.beforeCreate({ ...data }, ctx) : { ...data }
+    const fields  = await this.fields()
+    const payload = this.def?.hooks?.beforeCreate ? await this.def.hooks.beforeCreate({ ...data }, ctx) : { ...data }
     await pluginRunner.runHook('beforeCreate', this.name, payload, ctx)
-    payload = await this.cleanPayload(payload)
-    const id     = crypto.randomUUID()
-    const now    = new Date().toISOString()
-    const row    = { ...payload, id, created_at: now, updated_at: now }
-    const fields = await getFieldsForCollection(this.name)
-    const dbRow  = serializeRow(fields, row)
-    const cols   = Object.keys(dbRow).join(', ')
-    const ph     = Object.keys(dbRow).map(() => '?').join(', ')
-    await this.db.run(`INSERT INTO ${this.name} (${cols}) VALUES (${ph})`, Object.values(dbRow))
+    const id   = crypto.randomUUID()
+    const now  = new Date().toISOString()
+    const row  = { ...validateData(fields, payload, false), id, created_at: now, updated_at: now }
+    const cols = Object.keys(row)
+    await this.db.run(
+      `INSERT INTO ${this.q(this.name)} (${cols.map(c => this.q(c)).join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+      Object.values(row),
+    )
     const record = (await this.getById(id))!
     if (this.def?.hooks?.afterCreate) await this.def.hooks.afterCreate(record, ctx)
     await pluginRunner.runHook('afterCreate', this.name, record, ctx)
@@ -268,15 +394,12 @@ export class CollectionService {
   }
 
   async update(id: string, data: Record<string, unknown>, ctx: HookContext): Promise<CollectionRecord> {
-    await this.assertExists()
-    let payload = this.def?.hooks?.beforeUpdate ? await this.def.hooks.beforeUpdate(id, { ...data }, ctx) : { ...data }
+    const fields  = await this.fields()
+    const payload = this.def?.hooks?.beforeUpdate ? await this.def.hooks.beforeUpdate(id, { ...data }, ctx) : { ...data }
     await pluginRunner.runHook('beforeUpdate', this.name, payload, ctx)
-    payload = await this.cleanPayload(payload)
-    const row    = { ...payload, updated_at: new Date().toISOString() }
-    const fields = await getFieldsForCollection(this.name)
-    const dbRow  = serializeRow(fields, row)
-    const set    = Object.keys(dbRow).map(k => `${k} = ?`).join(', ')
-    await this.db.run(`UPDATE ${this.name} SET ${set} WHERE id = ?`, [...Object.values(dbRow), id])
+    const row = { ...validateData(fields, payload, true), updated_at: new Date().toISOString() }
+    const set = Object.keys(row).map(k => `${this.q(k)} = ?`).join(', ')
+    await this.db.run(`UPDATE ${this.q(this.name)} SET ${set} WHERE id = ?`, [...Object.values(row), id])
     const record = (await this.getById(id))!
     if (this.def?.hooks?.afterUpdate) await this.def.hooks.afterUpdate(record, ctx)
     await pluginRunner.runHook('afterUpdate', this.name, record, ctx)
@@ -284,10 +407,10 @@ export class CollectionService {
   }
 
   async delete(id: string, ctx: HookContext): Promise<void> {
-    await this.assertExists()
+    await this.fields()
     if (this.def?.hooks?.beforeDelete) await this.def.hooks.beforeDelete(id, ctx)
     await pluginRunner.runHook('beforeDelete', this.name, { id }, ctx)
-    await this.db.run(`DELETE FROM ${this.name} WHERE id = ?`, [id])
+    await this.db.run(`DELETE FROM ${this.q(this.name)} WHERE id = ?`, [id])
     if (this.def?.hooks?.afterDelete) await this.def.hooks.afterDelete(id, ctx)
     await pluginRunner.runHook('afterDelete', this.name, { id }, ctx)
   }
@@ -339,7 +462,8 @@ export async function expandRecords(
     // A relation field can name a target collection that was renamed/
     // deleted since the field was defined — skip rather than 500 the
     // whole request over one stale reference.
-    if (!isUsers && !(await db.tableExists(field.collection))) continue
+    const relatedFields = isUsers ? {} : await findFields(field.collection)
+    if (!relatedFields) continue
 
     // A `multiple: true` relation's value is an array of ids (already
     // decoded by CollectionService) rather than a single one.
@@ -356,17 +480,14 @@ export async function expandRecords(
     let related = await db.query<CollectionRecord>(
       isUsers
         ? `SELECT id, email, role, verified, created_at FROM _ob_users WHERE id IN (${placeholders})`
-        : `SELECT * FROM ${field.collection} WHERE id IN (${placeholders})`,
+        : `SELECT * FROM ${db.quoteIdent(field.collection)} WHERE id IN (${placeholders})`,
       ids,
     )
     // This is a raw query, not a CollectionService read, so any of the
     // related collection's own `multiple: true` relations haven't been
     // decoded from their JSON-string column form yet — do that now so both
     // the attached `expand` payload and any nested expand below see arrays.
-    if (!isUsers) {
-      const relatedFields = await getFieldsForCollection(field.collection)
-      related = related.map(r => deserializeRecord(relatedFields, r))
-    }
+    related = related.map(r => deserializeRecord(relatedFields, r))
 
     const readable: CollectionRecord[] = []
     for (const rel of related) {
@@ -380,6 +501,9 @@ export async function expandRecords(
     if (nestedPaths.length) {
       related = await expandRecords(field.collection, related, nestedPaths.join(','), user)
     }
+
+    // After the nested expand, which may itself need a hidden relation field.
+    related = stripHidden(relatedFields, related, user)
 
     const byId = new Map(related.map(r => [r.id, r]))
     for (const record of records) {

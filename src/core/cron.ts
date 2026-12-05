@@ -17,8 +17,9 @@ export interface CronJobDefinition {
   name: string
   /**
    * Standard 5-field cron expression, e.g. "0 3 * * *" (every day at
-   * 03:00), or a nickname like "@daily". Bun's in-process cron always
-   * interprets this in UTC — there's no per-job timezone override.
+   * 03:00), or a nickname like "@daily". Interpreted in the server
+   * process's timezone (the `TZ` env var; start with `TZ=UTC` for UTC) —
+   * there's no per-job timezone override.
    */
   schedule: string
   run: (ctx: CronJobContext) => Promise<void> | void
