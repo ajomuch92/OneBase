@@ -493,3 +493,7 @@ OneBase/
 - [x] Email verification, password reset, token refresh
 - [x] OpenAPI spec
 - [ ] Plugin marketplace
+
+## License
+
+[MIT](LICENSE)

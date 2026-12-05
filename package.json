@@ -2,13 +2,19 @@
   "name": "onebase",
   "version": "0.1.0",
   "description": "Backend as a Service — TypeScript first, single binary",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ajomuch92/OneBase.git"
+  },
   "module": "src/index.ts",
   "exports": {
     ".": "./src/index.ts"
   },
   "files": [
     "src",
-    "!src/**/*.test.ts"
+    "!src/**/*.test.ts",
+    "!src/api/admin/client.generated.txt"
   ],
   "bin": {
     "onebase": "./src/cli/index.ts"
