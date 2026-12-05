@@ -57,7 +57,12 @@ export const uploadService = {
   async serveFile(relativePath: string): Promise<Response> {
     const fullPath = join(UPLOAD_DIR, relativePath)
     if (!existsSync(fullPath)) return new Response('Not found', { status: 404 })
-    return new Response(Bun.file(fullPath))
+    // Uploads are user-controlled and share the admin UI's origin: `sandbox`
+    // stops an uploaded .html/.svg from running script there.
+    // shortcut: sandbox may also block the browser's inline PDF viewer; serve files from a separate origin if that matters.
+    return new Response(Bun.file(fullPath), {
+      headers: { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox" },
+    })
   },
 
   async deleteFile(id: string) {
