@@ -9,15 +9,15 @@ Like Pocketbase, but for the TypeScript ecosystem. Define your schema in TypeScr
 OneBase runs on [Bun](https://bun.sh). To start a new project:
 
 ```bash
-bunx onebase create my-app
+bunx @ajomuch92/onebase create my-app
 cd my-app
 bun install
 bun dev
 ```
 
-`create` writes a `package.json` that depends on `onebase`, an example
+`create` writes a `package.json` that depends on `@ajomuch92/onebase`, an example
 `schema/posts.ts`, `.env.example`, `.gitignore` and `tsconfig.json`. Your
-collections import from the package: `import { defineCollection } from "onebase"`.
+collections import from the package: `import { defineCollection } from "@ajomuch92/onebase"`.
 
 To work on OneBase itself, clone this repo and run:
 
@@ -109,7 +109,7 @@ independent counters.
 
 ```typescript
 // schema/posts.ts
-import { defineCollection } from "onebase";
+import { defineCollection } from "@ajomuch92/onebase";
 
 export const posts = defineCollection({
   name: "posts",
@@ -199,7 +199,7 @@ of roles, or a function. Function rules only run for signed-in users;
 anonymous callers only pass `'public'`.
 
 ```typescript
-import { defineCollection, PRESETS } from "onebase";
+import { defineCollection, PRESETS } from "@ajomuch92/onebase";
 
 defineCollection({
   name: "notes",
@@ -273,7 +273,7 @@ the link to your own frontend, which then posts the token back to
 
 ```typescript
 // schema/mailer.ts
-import { defineAuthMailer } from "onebase";
+import { defineAuthMailer } from "@ajomuch92/onebase";
 
 defineAuthMailer(async ({ type, email, token }) => {
   // type: "verify" | "reset" — tokens last 3 days / 1 hour
@@ -380,8 +380,8 @@ directory the same way `bun dev` does.
 > **Known limitation:** collections and cron jobs defined in `schema/`/
 > `jobs/` don't currently work when run from the *compiled* binary (they
 > work fine under `bun run`/`bun dev`/`onebase`) — those files
-> `import ... from "onebase"`, which the exe can't resolve to the copy
-> baked into itself, so it stops with "Cannot find package 'onebase'". Until
+> `import ... from "@ajomuch92/onebase"`, which the exe can't resolve to the copy
+> baked into itself, so it stops with "Cannot find package '@ajomuch92/onebase'". Until
 > that's fixed, use `onebase start` (or `bun run src/cli/index.ts start`) for anything that
 > relies on `schema/`/`jobs/` files. Also note that only SQLite is
 > currently usable from the compiled binary — `mysql`/`postgres`/`mssql`
@@ -393,7 +393,7 @@ directory the same way `bun dev` does.
 
 ```typescript
 // jobs/cleanup-sessions.ts
-import { defineCronJob } from "onebase";
+import { defineCronJob } from "@ajomuch92/onebase";
 
 defineCronJob({
   name: "cleanup-expired-sessions",
@@ -425,7 +425,7 @@ POST /admin/api/jobs/:name/run   Trigger a job immediately, outside its schedule
 ## Write a plugin
 
 ```typescript
-import { registerPlugin } from "onebase";
+import { registerPlugin } from "@ajomuch92/onebase";
 
 registerPlugin({
   name: "audit-log",

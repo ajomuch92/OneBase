@@ -1,4 +1,4 @@
-import { defineCollection, PRESETS } from 'onebase'
+import { defineCollection, PRESETS } from '@ajomuch92/onebase'
 
 export const comments = defineCollection({
   name: 'comments',

@@ -10,8 +10,8 @@
     "jsxImportSource":            "hono/jsx",
     "types": ["bun"],
     "paths": {
-      "onebase":   ["./src/index.ts"],
-      "onebase/*": ["./src/*"]
+      "@ajomuch92/onebase":   ["./src/index.ts"],
+      "@ajomuch92/onebase/*": ["./src/*"]
     }
   },
   "include": ["src", "schema", "jobs"]

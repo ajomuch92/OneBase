@@ -1,4 +1,4 @@
-import { defineCollection } from 'onebase'
+import { defineCollection } from '@ajomuch92/onebase'
 
 export const tags = defineCollection({
   name: 'tags',

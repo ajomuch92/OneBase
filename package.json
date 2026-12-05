@@ -1,8 +1,11 @@
 {
-  "name": "onebase",
+  "name": "@ajomuch92/onebase",
   "version": "0.1.0",
   "description": "Backend as a Service — TypeScript first, single binary",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ajomuch92/OneBase.git"

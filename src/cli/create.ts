@@ -9,15 +9,15 @@ const files = (name: string): Record<string, string> => ({
     private: true,
     type: 'module',
     scripts: {
-      dev:      'bun --watch node_modules/onebase/src/cli/index.ts start',
+      dev:      'bun --watch node_modules/@ajomuch92/onebase/src/cli/index.ts start',
       start:    'onebase start',
       generate: 'onebase generate',
     },
-    dependencies:    { onebase: `^${pkg.version}` },
+    dependencies:    { [pkg.name]: `^${pkg.version}` },
     devDependencies: { '@types/bun': 'latest' },
   }, null, 2) + '\n',
 
-  'schema/posts.ts': `import { defineCollection, PRESETS } from 'onebase'
+  'schema/posts.ts': `import { defineCollection, PRESETS } from '@ajomuch92/onebase'
 
 export const posts = defineCollection({
   name: 'posts',
